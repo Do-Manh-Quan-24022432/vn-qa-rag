@@ -1,1 +1,92 @@
-# vn-qa-rag
+# Verifiable & Adaptive Vietnamese QA (`vn-qa-rag` — Combo 1 Production)
+
+Hệ thống Hỏi đáp Tiếng Việt nâng cao kết hợp **Extractive QA** (PhoBERT-v2 / XLM-R có xử lý No-Answer chuẩn UIT-ViQuAD 2.0) và **Hybrid RAG 3 tầng có kiểm chứng** theo kiến trúc **Combo 1 Production**:
+
+- **Ingestion**: Docling (`PDF`/`DOCX`/`Markdown`, giữ nguyên bảng Markdown) + Parent-Child Chunking theo `Chương > Điều > Khoản` lưu Parent Docstore bằng SQLite (`data/processed/docstore.db`).
+- **Retrieval 3 tầng**: Qdrant Dense (`BAAI/bge-m3`) + BM25 tiếng Việt (đồng nhất `pyvi` từ `src/ingestion/text_norm.py`) → RRF (`k=60`) → Cross-Encoder Reranker (`BAAI/bge-reranker-v2-m3`) → Parent Chunk Expansion.
+- **Cascade Smart Router & Span Grounding**: Early Abstention theo ngưỡng Reranker → Fast Path PhoBERT Extractive QA → Fallback LLM streaming (`Groq`/`Gemini`/`OpenAI`/`Ollama`) kèm `SpanGrounder` định vị tọa độ `(start_char, end_char)` trên `raw_text` của Parent Chunk.
+- **Serving & Observability**: FastAPI SSE Streaming 5 event (`status`, `sources`, `token`, `citations`, `done`), Langfuse Tracing bọc 6 bước (`retrieve`, `rerank`, `router`, `extractive_qa`, `llm_generate`, `span_grounding`) tự động no-op khi `LANGFUSE_ENABLED=false`, UI 2 cột tô sáng vàng trích dẫn & Docker Compose trọn gói (`qdrant`, `postgres`, `langfuse`, `api`, `ui`).
+
+## Kiến trúc & Phân tách Local / Google Colab
+
+- **Cục bộ (Windows / CPU)**: Phát triển mã nguồn lõi `src/`, cấu hình YAML (`configs/*.yaml`), kiểm thử 4 lớp (`pytest` + `ruff`), Demo FastAPI SSE Streaming + UI highlight (`app/`).
+- **Google Colab GPU (T4 / L4 / A100)**: Huấn luyện mô hình nặng qua thin launchers trong `notebooks/` gọi trực tiếp CLI từ `src/` (không lặp logic trong notebook).
+
+```text
+vn-qa-rag/
+├── AGENTS.md                           # Luật lõi Antigravity luôn bật
+├── .agents/rules/                      # 3 luật chuyên biệt (vietnamese-nlp, rag-architecture, testing-and-eval)
+├── configs/                            # base.yaml, extractive.yaml, retrieval.yaml, rag.yaml, generation.yaml
+├── data/tiny/                          # 10 mẫu UIT-ViQuAD 2.0 + quy chế mẫu có 2 bảng Markdown
+├── src/
+│   ├── config.py                       # Nạp cấu hình hợp nhất pydantic-settings + YAML + config_hash
+│   ├── extractive/                     # dataset (doc_stride + align `_`), model, predictor, threshold, trainer
+│   ├── ingestion/                      # text_norm (NFC + pyvi/vncorenlp), docling_parser, parent_child_chunker (SQLite)
+│   ├── retrieval/                      # bm25_retriever, qdrant_store (bge-m3), hybrid_retriever (RRF + Reranker)
+│   ├── generation/                     # llm_client (async), prompt_builder, span_grounder, smart_router, qlora_train
+│   ├── observability/                  # tracing.py (Langfuse 6 span + feedback, tự động no-op khi tắt)
+│   └── evaluation/                     # EM/F1 (HasAns/NoAns), retrieval_eval, rag_eval (RAGAS), JSONL logger
+├── notebooks/
+│   ├── 00_run_all_colab.ipynb          # Thin Colab launcher 1 chạm: chạy trọn bộ M2–M5 + mở Web Demo
+│   ├── 01_train_extractive_colab.ipynb # Thin Colab launcher: Overfit-1-Batch + Train PhoBERT-v2 / XLM-R
+│   ├── 02_train_qlora_colab.ipynb      # Thin Colab launcher: Overfit-1-Batch + QLoRA 4-bit LLM 7B
+│   └── 03_build_vlsp_rag_eval_colab.ipynb # Thin Colab launcher: Index BGE-M3 + Benchmark 4 cấu hình VLSP 2025
+├── app/                                # FastAPI backend (api.py, service.py), standalone UI (ui.py), static UI
+├── scripts/smoke_test.sh               # Kiểm thử end-to-end API (hỗ trợ cả TestClient và curl)
+├── tests/                              # Unit tests, Overfit-1-Batch offline, End-to-End Smoke & API tests
+├── Dockerfile                          # Image Python 3.12 + uv dùng chung cho dịch vụ api & ui
+└── docker-compose.yml                  # Trọn gói: qdrant, postgres, langfuse, api, ui
+```
+
+## Khởi chạy cục bộ (nhanh, không cần tải trọng số nặng)
+
+Yêu cầu: Python `>= 3.12` và `uv`.
+
+```powershell
+# 1. Cài môi trường phát triển + ứng dụng Demo nhẹ
+uv sync --extra dev --extra app
+
+# 2. Chạy cổng chất lượng (Unit + Overfit offline + End-to-End Smoke + API SSE tests)
+uv run pytest -v
+uv run ruff check .
+uv run ruff format --check .
+
+# 3. Khởi chạy FastAPI + Web UI Demo (mặc định nạp sẵn data/tiny/quy_che_dao_tao_mau.md)
+uv run uvicorn app.api:app --reload
+```
+
+Mở trình duyệt tại `http://127.0.0.1:8000` (hoặc chạy riêng dịch vụ UI qua `uv run python -m app.ui` trên cổng `8501`) để:
+- Chọn chế độ `auto_router` / `extractive_only` / `rag_only`.
+- Upload tệp mới (`PDF`/`DOCX`/`MD`) qua `POST /api/v1/ingest`.
+- Theo dõi luồng SSE 5 event từ `POST /api/v1/query/stream`, xem badge tuyến (`⚡ Extractive ~Xms`, `🤖 RAG + LLM`, `🛡️ Abstained`), nhấn `[1][2]` để tự động cuộn và **tô sáng vàng đúng đoạn `(start_char, end_char)`**, và gửi đánh giá 👍/👎 qua `POST /api/v1/feedback`.
+
+## Khởi chạy trọn gói bằng Docker Compose & Smoke Test
+
+```bash
+# Sao chép cấu hình mẫu và điền API key nếu muốn dùng LLM ngoài / Langfuse
+cp .env.example .env
+
+# Chạy trọn gói qdrant + postgres + langfuse + api + ui
+docker compose up -d --build
+
+# Chạy Smoke Test bằng FastAPI TestClient (offline) hoặc curl vào server thật
+bash scripts/smoke_test.sh --mode testclient
+bash scripts/smoke_test.sh --mode curl --base-url http://localhost:8000
+```
+
+## Bộ dữ liệu chính thức (khai báo tập trung trong `configs/base.yaml`)
+
+| Milestone | Bộ dữ liệu Hugging Face | Quy mô & định dạng | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| **Milestone 2** (Extractive QA) | `taidng/UIT-ViQuAD2.0` | `train` 28.454 · `validation` 3.814 · `test` 7.301 (có `is_impossible` + `plausible_answers`) | Công khai, nạp trực tiếp bằng `--use-hf-dataset` |
+| **Milestone 3 & 5** (Legal RAG Corpus) | `longstnguyen/vlsp2025-legal-corpus` | 56.810 văn bản pháp luật Việt Nam có sẵn cấu trúc `Chương > Điều > Nội dung` + metadata số hiệu | Gated (`auto`): chấp thuận điều khoản trên HF & đặt `HF_TOKEN` |
+| **Milestone 3–5** (QLoRA SFT & RAG Eval) | `longstnguyen/vlsp2025-qa-non-reasoning` | 29.992 mẫu hỏi đáp pháp luật định dạng ChatML (`text`), tự động tách xác định `train`/`val`/`test` theo `seed=42` | Gated (`auto`): chấp thuận điều khoản trên HF & đặt `HF_TOKEN` |
+
+## Huấn luyện & Lập chỉ mục trên Google Colab GPU (chạy 1 chạm `Run All`)
+
+Mọi notebook đều tích hợp sẵn bảng chọn tham số `#@param`, cơ chế tự đồng bộ mã nguồn từ **GitHub hoặc Google Drive** (`SOURCE_MODE="auto"`), kiểm tra `HF_TOKEN` (Colab Secrets hoặc nhập trực tiếp) và chạy **fail-fast** dừng ngay nếu bước kiểm thử/Overfit thất bại:
+
+0. **Chạy trọn bộ 1 chạm (`notebooks/00_run_all_colab.ipynb`)**: Chỉ việc mở trên Colab GPU → tích chọn bước muốn chạy ở Cell 1 → nhấn `Runtime → Run all` để chạy lần lượt Cổng chất lượng (`pytest` + `ruff` + `smoke_test.sh`), Milestone 2–4 và mở thẳng Web UI Demo Highlight Trích dẫn ngay trên Colab.
+1. **Milestone 2 — Extractive QA (`notebooks/01_train_extractive_colab.ipynb`)**: Overfit-1-Batch → huấn luyện `taidng/UIT-ViQuAD2.0` (`python -m src.extractive.trainer --mode train --use-hf-dataset --device cuda`) → chấm tập `test` và lưu checkpoint + `threshold.json` + JSONL logs về Google Drive.
+2. **Milestone 3 & 5 — Indexing & Retrieval Benchmark (`notebooks/03_build_vlsp_rag_eval_colab.ipynb`)**: Tải `longstnguyen/vlsp2025-legal-corpus` + `vlsp2025-qa-non-reasoning` → tạo SQLite `docstore.db`, BM25 index, Qdrant `BAAI/bge-m3`, `vlsp_legal_docs.jsonl`, bảng Markdown so sánh 4 cấu hình và tùy chọn mở ngay Web UI Demo.
+3. **Milestone 4 — QLoRA 4-bit (`notebooks/02_train_qlora_colab.ipynb`)**: Xem trước SFT ChatML NFC → Overfit-1-Batch → huấn luyện `python -m src.generation.qlora_train --mode train --dataset-source vlsp_qa_hf` và lưu LoRA adapter về Google Drive.

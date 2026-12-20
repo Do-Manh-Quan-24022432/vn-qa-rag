@@ -1,0 +1,149 @@
+{
+  "version": "UIT-ViQuAD2.0-tiny",
+  "data": [
+    {
+      "title": "Quy chế đào tạo đại học - Thời gian và tín chỉ",
+      "paragraphs": [
+        {
+          "context": "Theo Quy chế đào tạo trình độ đại học theo hệ thống tín chỉ của Trường Đại học Công nghệ Mẫu, thời gian thiết kế chuẩn của chương trình cử nhân là 4 năm học (8 học kỳ chính) với tổng khối lượng tối thiểu 128 tín chỉ, còn chương trình kỹ sư là 4,5 năm học với tối thiểu 150 tín chỉ. Thời gian tối đa để sinh viên hoàn thành chương trình cử nhân là 8 năm, không tính thời gian bảo lưu do nghĩa vụ quân sự hoặc bệnh hiểm nghèo. Trong mỗi học kỳ chính (trừ học kỳ cuối khóa), sinh viên phải đăng ký tối thiểu 12 tín chỉ và không vượt quá 24 tín chỉ; riêng sinh viên có điểm trung bình tích lũy từ 3,20 trở lên và không bị cảnh báo học tập được phép đăng ký tối đa 28 tín chỉ.",
+          "qas": [
+            {
+              "id": "tiny-01",
+              "question": "Thời gian thiết kế chuẩn của chương trình đào tạo trình độ cử nhân là bao lâu?",
+              "answers": [
+                {
+                  "text": "4 năm học",
+                  "answer_start": 147
+                }
+              ],
+              "is_impossible": false
+            },
+            {
+              "id": "tiny-02",
+              "question": "Thời gian tối đa để sinh viên hoàn thành chương trình cử nhân là bao nhiêu năm?",
+              "answers": [
+                {
+                  "text": "8 năm",
+                  "answer_start": 347
+                }
+              ],
+              "is_impossible": false
+            },
+            {
+              "id": "tiny-03",
+              "question": "Mỗi học kỳ chính sinh viên phải đăng ký tối thiểu bao nhiêu tín chỉ?",
+              "answers": [
+                {
+                  "text": "12 tín chỉ",
+                  "answer_start": 505
+                }
+              ],
+              "is_impossible": false
+            },
+            {
+              "id": "tiny-04",
+              "question": "Thời gian đào tạo thiết kế chuẩn của chương trình tiến sĩ là bao nhiêu năm?",
+              "answers": [],
+              "is_impossible": true,
+              "plausible_answers": [
+                {
+                  "text": "4,5 năm học",
+                  "answer_start": 243
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Quy chế đào tạo đại học - Học bổng khuyến khích học tập",
+      "paragraphs": [
+        {
+          "context": "Học bổng khuyến khích học tập được xét cấp theo từng học kỳ chính dựa trên điểm trung bình học kỳ theo thang điểm 4 và điểm rèn luyện theo thang điểm 100. Cụ thể, học bổng loại Xuất sắc yêu cầu điểm trung bình học kỳ từ 3,60 trở lên, điểm rèn luyện từ 90 trở lên, không có học phần nào dưới điểm B và có mức hưởng bằng 120% mức học phí học kỳ. Học bổng loại Giỏi yêu cầu điểm trung bình từ 3,20 đến dưới 3,60, điểm rèn luyện từ 80 trở lên với mức hưởng bằng 110% mức học phí học kỳ. Học bổng loại Khá yêu cầu điểm trung bình từ 2,50 đến dưới 3,20 và điểm rèn luyện từ 65 trở lên, hưởng 100% mức học phí học kỳ. Điều kiện chung là sinh viên phải hoàn thành tối thiểu 15 tín chỉ trong học kỳ xét học bổng.",
+          "qas": [
+            {
+              "id": "tiny-05",
+              "question": "Học bổng loại Xuất sắc yêu cầu điểm trung bình học kỳ tối thiểu là bao nhiêu?",
+              "answers": [
+                {
+                  "text": "3,60",
+                  "answer_start": 220
+                }
+              ],
+              "is_impossible": false
+            },
+            {
+              "id": "tiny-06",
+              "question": "Mức hưởng của học bổng khuyến khích học tập loại Giỏi là bao nhiêu?",
+              "answers": [
+                {
+                  "text": "110% mức học phí học kỳ",
+                  "answer_start": 458
+                }
+              ],
+              "is_impossible": false
+            },
+            {
+              "id": "tiny-07",
+              "question": "Sinh viên nhận học bổng loại Khá có được miễn hoàn toàn tiền ký túc xá không?",
+              "answers": [],
+              "is_impossible": true,
+              "plausible_answers": [
+                {
+                  "text": "100% mức học phí học kỳ",
+                  "answer_start": 586
+                }
+              ]
+            },
+            {
+              "id": "tiny-08",
+              "question": "Điểm rèn luyện tối thiểu để được đăng ký học vượt là bao nhiêu?",
+              "answers": [],
+              "is_impossible": true,
+              "plausible_answers": [
+                {
+                  "text": "80",
+                  "answer_start": 428
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Quy chế đào tạo đại học - Phúc khảo và gia hạn học phí",
+      "paragraphs": [
+        {
+          "context": "Điểm tổng kết học phần được chấm theo thang điểm 10 rồi quy đổi sang điểm chữ từ A đến F và điểm hệ 4 tương ứng, trong đó điểm D (1,0 hệ 4) là ngưỡng đạt tối thiểu. Sinh viên nhận điểm F đối với học phần bắt buộc phải đăng ký học lại học phần đó. Nếu có thắc mắc về kết quả chấm thi, sinh viên có quyền nộp đơn đề nghị phúc khảo bài thi kết thúc học phần tại Phòng Khảo thí và Đảm bảo chất lượng trong thời hạn 7 ngày làm việc kể từ ngày công bố điểm chính thức trên cổng thông tin đào tạo. Ngoài ra, sinh viên có hoàn cảnh khó khăn có thể nộp đơn xin gia hạn đóng học phí tối đa 30 ngày tại Phòng Công tác Sinh viên.",
+          "qas": [
+            {
+              "id": "tiny-09",
+              "question": "Sinh viên phải nộp đơn phúc khảo bài thi kết thúc học phần trong thời hạn bao lâu?",
+              "answers": [
+                {
+                  "text": "7 ngày làm việc",
+                  "answer_start": 411
+                }
+              ],
+              "is_impossible": false
+            },
+            {
+              "id": "tiny-10",
+              "question": "Lệ phí nộp đơn phúc khảo cho mỗi học phần là bao nhiêu tiền?",
+              "answers": [],
+              "is_impossible": true,
+              "plausible_answers": [
+                {
+                  "text": "30 ngày",
+                  "answer_start": 580
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

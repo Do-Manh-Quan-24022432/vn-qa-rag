@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vn-qa-rag"
+version = "0.1.0"
+description = "Hệ thống Hỏi đáp Tiếng Việt: Extractive QA tích hợp Hybrid RAG có kiểm chứng (Verifiable & Adaptive QA)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.9,<3.0",
+    "pydantic-settings>=2.6,<3.0",
+    "pyyaml>=6.0.2",
+    "pyvi>=0.1.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.8",
+    "httpx>=0.28",
+]
+ml = [
+    "torch>=2.4",
+    "transformers>=4.46",
+    "datasets>=3.0",
+    "accelerate>=1.0",
+    "numpy>=1.26",
+]
+rag = [
+    "qdrant-client>=1.12",
+    "rank-bm25>=0.2.2",
+    "sentence-transformers>=3.2",
+]
+qlora = [
+    "peft>=0.13",
+    "trl>=0.12",
+    "bitsandbytes>=0.44",
+]
+eval = [
+    "ragas>=0.2",
+    "openai>=1.55",
+]
+app = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "sse-starlette>=2.1",
+    "python-multipart>=0.0.12",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src", "app"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["."]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["src", "app", "tests"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers -m 'not slow and not colab'"
+filterwarnings = [
+    "ignore::SyntaxWarning:pyvi.*",
+]
+markers = [
+    "slow: bài test tải trọng số mô hình thật hoặc tốn tài nguyên tính toán",
+    "colab: bài test thiết kế để chạy trên GPU Google Colab",
+]

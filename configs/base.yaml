@@ -1,0 +1,55 @@
+project:
+  name: "vn-qa-rag"
+  environment: "local_smoke" # local_smoke | local_demo | colab_t4 | colab_a100
+  seed: 42
+
+paths:
+  data_raw_dir: "data/raw"
+  data_processed_dir: "data/processed"
+  data_tiny_dir: "data/tiny"
+  tiny_viquad_path: "data/tiny/viquad_tiny.json"
+  tiny_regulation_path: "data/tiny/quy_che_dao_tao_mau.md"
+  checkpoint_dir: "checkpoints"
+  eval_log_dir: "outputs/eval_logs"
+
+nlp:
+  unicode_form: "NFC"
+  word_segmenter: "pyvi" # pyvi (mặc định Windows/CI) | vncorenlp (tùy chọn trên Colab/JVM)
+  vncorenlp_save_dir: "checkpoints/vncorenlp"
+  lowercase_for_bm25: true
+  strip_punctuation_for_eval: true
+
+datasets:
+  extractive:
+    hf_repo_id: "taidng/UIT-ViQuAD2.0"
+    train_split: "train"
+    validation_split: "validation"
+    test_split: "test"
+    max_train_samples: null
+    max_eval_samples: null
+    offset_repair_window: 24
+    gated: false
+  legal_corpus:
+    hf_repo_id: "longstnguyen/vlsp2025-legal-corpus"
+    split: "train"
+    max_documents: 500 # đặt null trên Colab A100/server để nạp toàn bộ 56,810 văn bản luật
+    skip_deprecated: false
+    export_jsonl_path: "data/processed/vlsp_legal_docs.jsonl"
+    gated: true
+  legal_qa:
+    hf_repo_id: "longstnguyen/vlsp2025-qa-non-reasoning"
+    split: "train"
+    val_ratio: 0.05
+    test_ratio: 0.05
+    max_train_samples: null
+    max_eval_samples: 200
+    gated: true
+
+server:
+  api_base_url: "http://localhost:8000"
+  ui_host: "0.0.0.0"
+  ui_port: 8501
+  proxy_timeout_seconds: 120.0
+  max_upload_size_mb: 25
+  max_recent_traces: 500
+  max_feedback_history: 1000

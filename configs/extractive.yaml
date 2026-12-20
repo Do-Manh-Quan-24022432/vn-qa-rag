@@ -1,0 +1,40 @@
+model:
+  backbone: "vinai/phobert-base-v2" # vinai/phobert-base-v2 (tối đa 256 token) | xlm-roberta-base (512)
+  use_word_segmentation: true # true cho PhoBERT-v2, false cho XLM-R
+  max_length: 256
+  doc_stride: 64
+  max_query_length: 64
+  max_answer_length: 50
+  n_best_size: 20
+
+no_answer:
+  # score_diff = null_score - best_non_null_score; nếu > threshold -> No-Answer
+  threshold: 0.0
+  sweep_min: -5.0
+  sweep_max: 5.0
+  sweep_steps: 101
+
+training:
+  # Mặc định tối ưu để huấn luyện trên Google Colab GPU (T4 16GB / L4 / A100)
+  runtime_target: "colab"
+  output_dir: "checkpoints/extractive/phobert-v2"
+  num_train_epochs: 3
+  learning_rate: 3.0e-5
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  per_device_train_batch_size: 16
+  per_device_eval_batch_size: 32
+  gradient_accumulation_steps: 2
+  max_grad_norm: 1.0
+  fp16: true
+  bf16: false
+  eval_strategy: "epoch"
+  save_strategy: "epoch"
+  logging_steps: 50
+
+overfit_one_batch:
+  batch_size: 4
+  num_steps: 60
+  learning_rate: 1.0e-4
+  target_max_loss: 0.15
+  target_min_em: 0.90

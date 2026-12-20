@@ -1,0 +1,41 @@
+ingestion:
+  preserve_markdown_tables: true
+  repeat_table_header_on_split: true
+  detect_vietnamese_hierarchy: true # Chương / Điều / Khoản / Điểm
+  parent_chunk_size: 1200
+  parent_chunk_overlap: 150
+  child_chunk_size: 350
+  child_chunk_overlap: 60
+
+bm25:
+  k1: 1.5
+  b: 0.75
+  top_k: 20
+
+dense:
+  model_name: "BAAI/bge-m3"
+  embedding_dim: 1024
+  batch_size: 16
+  upsert_batch_size: 128
+  normalize_embeddings: true
+  top_k: 20
+
+qdrant:
+  mode: "local" # local (nhúng trên đĩa/RAM) | server (Docker docker-compose.yml)
+  local_path: "qdrant_local"
+  url: "http://localhost:6333"
+  collection_name: "vn_qa_child_chunks"
+  distance: "Cosine"
+
+hybrid:
+  fusion_method: "rrf"
+  rrf_k: 60
+  bm25_weight: 0.5
+  dense_weight: 0.5
+  rrf_top_n: 15
+
+reranker:
+  enabled: true
+  model_name: "BAAI/bge-reranker-v2-m3"
+  top_k: 5
+  min_score: 0.10

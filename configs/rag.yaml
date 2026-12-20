@@ -1,0 +1,66 @@
+# Cấu hình chuẩn Combo 1 Production cho tầng Ingestion, Hybrid Retrieval 3 tầng & Evaluation
+
+runtime_backend: "auto" # auto (local_smoke -> mock; local_demo/colab -> bge nếu sẵn sàng) | bge | mock
+
+docling:
+  enabled: true
+  do_ocr: false
+  do_table_structure: true
+  preserve_markdown_tables: true
+  supported_extensions:
+    - ".pdf"
+    - ".docx"
+    - ".md"
+    - ".txt"
+
+chunking:
+  preserve_markdown_tables: true
+  repeat_table_header_on_split: true
+  detect_vietnamese_hierarchy: true # Chương > Điều > Khoản > Điểm
+  parent_chunk_size: 1400
+  parent_chunk_overlap: 150
+  child_chunk_size: 350
+  child_chunk_overlap: 60
+  docstore_sqlite_path: "data/processed/docstore.db"
+
+bm25:
+  k1: 1.5
+  b: 0.75
+  top_k: 20
+  index_path: "data/processed/bm25_index.json"
+
+qdrant:
+  mode: "local" # local (nhúng trên đĩa/RAM) | server (Docker docker-compose.yml)
+  local_path: "data/processed/qdrant_local"
+  url: "http://localhost:6333"
+  collection_name: "vn_qa_child_chunks"
+  distance: "Cosine"
+
+dense:
+  model_name: "BAAI/bge-m3"
+  embedding_dim: 1024
+  batch_size: 16
+  upsert_batch_size: 128
+  normalize_embeddings: true
+  top_k: 20
+
+rrf:
+  k: 60
+  bm25_weight: 0.5
+  dense_weight: 0.5
+  top_n: 15
+
+reranker:
+  enabled: true
+  model_name: "BAAI/bge-reranker-v2-m3"
+  apply_sigmoid: true # Chuẩn hóa raw logits CrossEncoder về thang xác suất [0, 1]
+  top_k: 5
+  min_score: 0.10
+  early_abstention_threshold: 0.20
+
+evaluation:
+  ks:
+    - 1
+    - 3
+    - 5
+  eval_log_dir: "outputs/eval_logs"

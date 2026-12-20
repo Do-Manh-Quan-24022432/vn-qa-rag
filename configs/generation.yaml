@@ -1,0 +1,87 @@
+generator:
+  provider: "openai_compatible" # openai_compatible | groq | gemini | openai | ollama | hf_local
+  model_name: "Qwen/Qwen2.5-7B-Instruct"
+  temperature: 0.1
+  top_p: 0.9
+  max_new_tokens: 512
+  timeout_seconds: 60
+  max_retries: 2
+  retry_backoff_seconds: 0.5
+  provider_base_urls:
+    groq: "https://api.groq.com/openai/v1"
+    gemini: "https://generativelanguage.googleapis.com/v1beta/openai"
+    openai: "https://api.openai.com/v1"
+    ollama: "http://localhost:11434/v1"
+    openai_compatible: "http://localhost:11434/v1"
+  offline_min_query_coverage: 0.45
+  offline_max_sentences: 3
+  require_inline_citations: true
+  min_citation_support_ratio: 0.25
+  abstention_message: "Không đủ thông tin trong tài liệu được cung cấp để trả lời câu hỏi này."
+  citation_instruction: "Mọi thông tin sự kiện, con số hoặc điều kiện trong câu trả lời BẮT BUỘC phải kèm trích dẫn nội tuyến dạng [1], [2] tương ứng đúng số thứ tự nguồn cung cấp."
+  no_citation_instruction: "Trả lời ngắn gọn, chính xác dựa trên ngữ cảnh cung cấp."
+  system_prompt_template: "Bạn là trợ lý hỏi đáp tiếng Việt có kiểm chứng. Chỉ sử dụng bằng chứng có trong các đoạn ngữ cảnh được đánh số dưới đây; tuyệt đối không suy diễn hoặc đưa thêm kiến thức ngoài tài liệu. {citation_clause} Nếu ngữ cảnh không chứa đủ thông tin để trả lời chắc chắn, hãy trả lời nguyên văn: \"{abstention_message}\""
+  user_prompt_template: "Ngữ cảnh tham khảo:\n{context_section}\n\nCâu hỏi: {question}\n\nTrả lời bằng tiếng Việt kèm trích dẫn nội tuyến [i]:"
+
+router:
+  enabled: true
+  # Bước 1 (Early Abstention): max_rerank_score < min_rerank_score -> từ chối ngay
+  min_rerank_score: 0.20
+  # Bước 2 (Fast Path): Extractive QA vượt ngưỡng tin cậy & câu hỏi tra cứu đơn -> trả trực tiếp
+  extractive_min_confidence: 0.65
+  synthesis_keywords:
+    - "so sánh"
+    - "tổng hợp"
+    - "tóm tắt"
+    - "phân biệt"
+    - "liệt kê"
+    - "những điều kiện nào"
+    - "tất cả"
+    - "bảng"
+  escalate_on_no_answer: true
+
+span_grounding:
+  prefer_extractive_grounder: true
+  min_sentence_overlap: 0.20
+  max_span_chars: 320
+  abstain_on_invalid_grounding: true
+
+qlora:
+  # Cấu hình huấn luyện QLoRA 4-bit trên Google Colab (T4 16GB / L4 / A100)
+  runtime_target: "colab"
+  base_model: "Qwen/Qwen2.5-7B-Instruct"
+  output_dir: "checkpoints/qlora/qwen2.5-7b-vn-qa"
+  load_in_4bit: true
+  bnb_4bit_quant_type: "nf4"
+  bnb_4bit_use_double_quant: true
+  bnb_4bit_compute_dtype: "float16" # đổi thành bfloat16 trên Colab L4/A100
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+    - "gate_proj"
+    - "up_proj"
+    - "down_proj"
+  max_seq_length: 2048
+  gradient_checkpointing: true # Bắt buộc bật trên Colab T4 16GB để tránh OOM khi train 7B
+  num_train_epochs: 2
+  learning_rate: 2.0e-4
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 8
+  logging_steps: 10
+  save_strategy: "epoch"
+  overfit_one_batch_steps: 30
+  overfit_target_max_loss: 0.25
+
+evaluation:
+  ragas_metrics:
+    - "faithfulness"
+    - "answer_relevancy"
+    - "context_precision"
+    - "context_recall"
+  hallucination_faithfulness_threshold: 0.75
+  eval_log_dir: "outputs/eval_logs"

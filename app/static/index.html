@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Verifiable &amp; Adaptive Vietnamese QA — Combo 1 Demo</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge">VN-QA</div>
+      <div>
+        <h1>Verifiable &amp; Adaptive Vietnamese QA</h1>
+        <p class="subtitle">Combo 1: Docling · Qdrant bge-m3 + BM25 + RRF · Cascade Router · Langfuse</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="health-pill" class="status-pill">Đang kết nối...</span>
+      <input
+        id="upload-file-input"
+        type="file"
+        accept=".pdf,.docx,.md,.txt"
+        hidden
+      />
+      <button id="upload-file-btn" class="btn-primary btn-compact" type="button">
+        ↑ Upload PDF / DOCX / MD
+      </button>
+      <button id="open-ingest-btn" class="btn-secondary" type="button">+ Dán Markdown</button>
+    </div>
+  </header>
+
+  <div id="toast-banner" class="toast-banner" hidden role="status" aria-live="polite"></div>
+
+  <main class="workspace">
+    <!-- Cột trái: Chat Streaming + Chọn chế độ + Badge tuyến + Thumbs Up/Down -->
+    <section class="panel chat-panel">
+      <div class="panel-header">
+        <h2>Hỏi đáp &amp; Kiểm chứng</h2>
+        <div class="mode-control">
+          <label for="mode-select">Chế độ:</label>
+          <select id="mode-select" aria-label="Chọn chế độ định tuyến">
+            <option value="auto_router" selected>Tự động (auto_router)</option>
+            <option value="extractive_only">Chỉ Extractive QA (extractive_only)</option>
+            <option value="rag_only">Chỉ RAG + LLM (rag_only)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="quick-prompts">
+        <button class="chip chip-ext" data-question="Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần là bao nhiêu ngày làm việc?">
+          ⚡ Tra cứu đơn (Extractive)
+        </button>
+        <button class="chip chip-rag" data-question="So sánh điều kiện và mức hưởng giữa học bổng loại Xuất sắc và loại Giỏi?">
+          🤖 So sánh bảng biểu (RAG + LLM)
+        </button>
+        <button class="chip chip-abs" data-question="Thủ đô của nước Pháp là thành phố nào?">
+          🛡️ Ngoài tài liệu (Abstained)
+        </button>
+      </div>
+
+      <div id="messages" class="messages">
+        <div class="empty-state">
+          <p>
+            Đặt câu hỏi tiếng Việt hoặc chọn ví dụ phía trên để theo dõi SSE 5 event
+            (<code>status</code> → <code>sources</code> → <code>token</code> →
+            <code>citations</code> → <code>done</code>) và nhấn thẻ <code>[1]</code> <code>[2]</code>
+            để tô sáng vàng đúng đoạn <code>(start_char, end_char)</code> bên phải.
+          </p>
+        </div>
+      </div>
+
+      <form id="qa-form" class="composer">
+        <input
+          id="question-input"
+          type="text"
+          placeholder="Đặt câu hỏi về quy chế đào tạo, thang điểm, học bổng, học phí..."
+          autocomplete="off"
+          required
+        />
+        <button id="submit-btn" class="btn-primary" type="submit">Hỏi ngay</button>
+      </form>
+    </section>
+
+    <!-- Cột phải: Tài liệu nguồn & Tô sáng vàng chính xác (start_char, end_char) -->
+    <section class="panel doc-panel">
+      <div class="panel-header">
+        <div class="doc-header-left">
+          <h2>Tài liệu nguồn</h2>
+          <select id="doc-select" aria-label="Chọn tài liệu"></select>
+        </div>
+        <div class="viewer-toggle" role="group" aria-label="Chế độ xem nguồn">
+          <button id="view-full-btn" class="toggle-btn active" type="button">Toàn văn</button>
+          <button id="view-parent-btn" class="toggle-btn" type="button">Parent Chunk</button>
+        </div>
+      </div>
+      <div id="highlight-info" class="highlight-bar">Chưa có trích dẫn đang chọn</div>
+
+      <div id="doc-viewer" class="doc-viewer" aria-live="polite">
+        Đang tải tài liệu nguồn...
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal dán nhanh văn bản Markdown -->
+  <dialog id="ingest-modal" class="modal">
+    <form id="ingest-form" class="modal-card">
+      <div class="modal-header">
+        <h3>Dán nhanh tài liệu Markdown / Quy chế</h3>
+        <button id="close-ingest-btn" class="btn-icon" type="button" aria-label="Đóng">&times;</button>
+      </div>
+      <label class="field">
+        <span>Mã tài liệu (doc_id)</span>
+        <input id="ingest-doc-id" type="text" placeholder="vi_du_quy_che_2026" required />
+      </label>
+      <label class="field">
+        <span>Tiêu đề</span>
+        <input id="ingest-title" type="text" placeholder="Quy chế công tác sinh viên 2026" required />
+      </label>
+      <label class="field">
+        <span>Nội dung (hỗ trợ Chương / Điều / Khoản và bảng Markdown)</span>
+        <textarea id="ingest-content" rows="10" placeholder="## Chương I...&#10;### Điều 1..." required></textarea>
+      </label>
+      <div class="modal-actions">
+        <button id="cancel-ingest-btn" class="btn-secondary" type="button">Hủy</button>
+        <button class="btn-primary" type="submit">Lập chỉ mục ngay</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
