@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from collections.abc import Sequence
@@ -10,7 +11,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.config import Combo1ChunkingConfig, IngestionConfig
-from src.ingestion.docling_parser import ParsedDoclingDocument
+from src.ingestion.docling_parser import DoclingPage, ParsedDoclingDocument
 from src.ingestion.parser import Document, ParsedBlock, parse_document
 from src.ingestion.text_norm import normalize_nfc
 
@@ -111,6 +112,19 @@ class SQLiteParentDocstore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_parent_chunks_doc_id ON parent_chunks (doc_id)"
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                    doc_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    source_path TEXT,
+                    markdown_content TEXT NOT NULL,
+                    pages_json TEXT NOT NULL,
+                    has_tables INTEGER NOT NULL,
+                    parser_backend TEXT NOT NULL
+                )
+                """
+            )
 
     def __enter__(self) -> SQLiteParentDocstore:
         return self
@@ -208,8 +222,123 @@ class SQLiteParentDocstore:
             rows = cur.fetchall()
         return [self._row_to_parent(r) for r in rows]
 
+    def upsert_document(self, doc: ParsedDoclingDocument) -> None:
+        """Lưu bền vững toàn văn `ParsedDoclingDocument` để tự khôi phục sau khi restart."""
+        pages_json = json.dumps(
+            [p.model_dump(mode="json") for p in doc.pages],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO documents (
+                    doc_id, title, source_path, markdown_content,
+                    pages_json, has_tables, parser_backend
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    title=excluded.title,
+                    source_path=excluded.source_path,
+                    markdown_content=excluded.markdown_content,
+                    pages_json=excluded.pages_json,
+                    has_tables=excluded.has_tables,
+                    parser_backend=excluded.parser_backend
+                """,
+                (
+                    doc.doc_id,
+                    doc.title,
+                    doc.source_path,
+                    doc.markdown_content,
+                    pages_json,
+                    int(doc.has_tables),
+                    doc.parser_backend,
+                ),
+            )
+
+    def list_documents(self) -> list[ParsedDoclingDocument]:
+        """Tải lại toàn bộ `ParsedDoclingDocument` đã lưu trong SQLite (khôi phục khi restart)."""
+        with self._lock:
+            cur = self._conn.execute("SELECT * FROM documents ORDER BY doc_id ASC")
+            rows = cur.fetchall()
+        docs: list[ParsedDoclingDocument] = []
+        for row in rows:
+            pages = [DoclingPage.model_validate(p) for p in json.loads(str(row["pages_json"]))]
+            docs.append(
+                ParsedDoclingDocument(
+                    doc_id=str(row["doc_id"]),
+                    title=str(row["title"]),
+                    source_path=row["source_path"],
+                    markdown_content=str(row["markdown_content"]),
+                    pages=pages,
+                    has_tables=bool(row["has_tables"]),
+                    parser_backend=row["parser_backend"],
+                )
+            )
+        return docs
+
+    def replace_document(
+        self,
+        doc: ParsedDoclingDocument,
+        parents: Sequence[Combo1ParentChunk],
+    ) -> int:
+        """Thay thế nguyên tử tài liệu + toàn bộ Parent Chunks trong đúng 1 transaction SQLite."""
+        pages_json = json.dumps(
+            [p.model_dump(mode="json") for p in doc.pages],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        rows = [
+            (
+                p.parent_id,
+                p.doc_id,
+                p.text,
+                p.hierarchy_path,
+                p.page_no,
+                int(p.has_table),
+                p.start_char,
+                p.end_char,
+                p.table_caption,
+            )
+            for p in parents
+        ]
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc.doc_id,))
+            self._conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc.doc_id,))
+            self._conn.execute(
+                """
+                INSERT INTO documents (
+                    doc_id, title, source_path, markdown_content,
+                    pages_json, has_tables, parser_backend
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    doc.doc_id,
+                    doc.title,
+                    doc.source_path,
+                    doc.markdown_content,
+                    pages_json,
+                    int(doc.has_tables),
+                    doc.parser_backend,
+                ),
+            )
+            if rows:
+                self._conn.executemany(
+                    """
+                    INSERT INTO parent_chunks (
+                        parent_id, doc_id, text, hierarchy_path, page_no,
+                        has_table, start_char, end_char, table_caption
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+        return len(rows)
+
     def delete_doc(self, doc_id: str) -> int:
         with self._lock, self._conn:
+            self._conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
             cur = self._conn.execute("DELETE FROM parent_chunks WHERE doc_id = ?", (doc_id,))
         return int(cur.rowcount)
 

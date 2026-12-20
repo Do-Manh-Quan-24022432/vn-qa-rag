@@ -18,7 +18,7 @@ from src.evaluation.logger import (
     RouteType,
 )
 from src.generation.llm_client import AsyncLLMClientProtocol
-from src.generation.prompt_builder import build_combo1_prompt
+from src.generation.prompt_builder import BuiltPrompt, build_combo1_prompt
 from src.generation.router import ExtractiveReaderProtocol
 from src.generation.span_grounder import (
     GroundedCitationSpan,
@@ -30,6 +30,7 @@ from src.ingestion.text_norm import WordSegmenter, create_word_segmenter, normal
 from src.retrieval.hybrid_retriever import Combo1HybridRetriever, ExpandedParentResult
 
 CascadeRoute = Literal["abstain", "extractive", "rag"]
+RouterMode = Literal["auto_router", "extractive_only", "rag_only"]
 
 
 class CascadeQAResponse(BaseModel):
@@ -139,8 +140,21 @@ class CascadeSmartRouter:
             normalize_nfc(kw).lower() in q_lower for kw in self.router_cfg.synthesis_keywords
         )
 
-    async def aanswer(self, question: str, *, top_k: int | None = None) -> CascadeQAResponse:
-        """Chạy trọn 3 chốt Cascade Smart Router và trả về `CascadeQAResponse`."""
+    def _iter_llm_tokens(self, built_prompt: BuiltPrompt) -> AsyncIterator[str]:
+        """Ưu tiên `astream_built_prompt` (khi dùng offline client) để bền vững với YAML custom."""
+        stream_built = getattr(self.llm_client, "astream_built_prompt", None)
+        if callable(stream_built):
+            return stream_built(built_prompt, self.generator_cfg)
+        return self.llm_client.astream(built_prompt.messages, self.generator_cfg)
+
+    async def aanswer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        mode: RouterMode = "auto_router",
+    ) -> CascadeQAResponse:
+        """Chạy trọn 3 chốt Cascade Smart Router theo `auto_router`/`extractive_only`/`rag_only`."""
         q_nfc = normalize_nfc(question)
         t_total = time.perf_counter()
 
@@ -174,11 +188,20 @@ class CascadeSmartRouter:
 
         t_route = time.perf_counter()
         needs_synthesis = self.is_synthesis_query(q_nfc)
-        can_fast_path = (
-            self.router_cfg.enabled and self.extractive_reader is not None and not needs_synthesis
-        )
+        if mode == "rag_only":
+            can_fast_path = False
+            fallback_reason = "forced_rag_only"
+        elif mode == "extractive_only":
+            can_fast_path = self.extractive_reader is not None
+            fallback_reason = "forced_extractive_only"
+        else:
+            can_fast_path = (
+                self.router_cfg.enabled
+                and self.extractive_reader is not None
+                and not needs_synthesis
+            )
+            fallback_reason = "synthesis_query_rag" if needs_synthesis else "rag_default"
         routing_ms = round((time.perf_counter() - t_route) * 1000.0, 3)
-        fallback_reason = "synthesis_query_rag" if needs_synthesis else "rag_default"
 
         # BƯỚC 2 (Fast Path): PhoBERT Extractive QA cho câu hỏi tra cứu sự kiện đơn
         if can_fast_path and self.extractive_reader is not None:
@@ -218,11 +241,16 @@ class CascadeSmartRouter:
                     grounding_score=pred.confidence,
                 )
                 ans_text = f"{quote} [1]" if self.generator_cfg.require_inline_citations else quote
+                ext_reason = (
+                    "forced_extractive_only"
+                    if mode == "extractive_only"
+                    else "fast_path_extractive_qa"
+                )
                 total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
                 return CascadeQAResponse(
                     question=q_nfc,
                     route="extractive",
-                    routing_reason="fast_path_extractive_qa",
+                    routing_reason=ext_reason,
                     answer=ans_text,
                     is_abstained=False,
                     confidence=pred.confidence,
@@ -240,12 +268,19 @@ class CascadeSmartRouter:
                     ),
                 )
 
-            if pred.is_unanswerable and not self.router_cfg.escalate_on_no_answer:
+            if mode == "extractive_only" or (
+                pred.is_unanswerable and not self.router_cfg.escalate_on_no_answer
+            ):
+                abs_reason = (
+                    "extractive_only_no_answer"
+                    if mode == "extractive_only"
+                    else "extractive_no_answer"
+                )
                 total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
                 return CascadeQAResponse(
                     question=q_nfc,
                     route="abstain",
-                    routing_reason="extractive_no_answer",
+                    routing_reason=abs_reason,
                     answer=self.generator_cfg.abstention_message,
                     is_abstained=True,
                     confidence=pred.confidence,
@@ -265,14 +300,59 @@ class CascadeSmartRouter:
                 if pred.is_unanswerable
                 else "fallback_after_extractive_low_confidence"
             )
+        elif mode == "extractive_only":
+            total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
+            return CascadeQAResponse(
+                question=q_nfc,
+                route="abstain",
+                routing_reason="extractive_only_no_reader",
+                answer=self.generator_cfg.abstention_message,
+                is_abstained=True,
+                confidence=0.0,
+                max_rerank_score=max_rerank,
+                parents=parents,
+                latency_ms=LatencyBreakdown(
+                    retrieval_ms=retrieval.retrieval_ms,
+                    rerank_ms=retrieval.rerank_ms,
+                    routing_ms=routing_ms,
+                    total_ms=total_ms,
+                ),
+            )
 
-        # BƯỚC 3 (Fallback Path): LLM Streaming + Span Grounding
+        # BƯỚC 3 (Fallback Path): LLM Streaming + Span Grounding (phục hồi an toàn khi LLM lỗi)
         built_prompt = build_combo1_prompt(q_nfc, parents, self.generator_cfg)
         t_llm = time.perf_counter()
         chunks: list[str] = []
-        async for delta in self.llm_client.astream(built_prompt.messages, self.generator_cfg):
-            chunks.append(delta)
+        stream_error: str | None = None
+        try:
+            async for delta in self._iter_llm_tokens(built_prompt):
+                chunks.append(delta)
+        except Exception as exc:
+            stream_error = str(exc)
         llm_ms = round((time.perf_counter() - t_llm) * 1000.0, 3)
+
+        if stream_error is not None:
+            total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
+            return CascadeQAResponse(
+                question=q_nfc,
+                route="abstain",
+                routing_reason="llm_stream_error",
+                answer=self.generator_cfg.abstention_message,
+                is_abstained=True,
+                confidence=0.0,
+                max_rerank_score=max_rerank,
+                parents=parents,
+                citations=[],
+                grounding=None,
+                prompt=built_prompt.full_prompt,
+                latency_ms=LatencyBreakdown(
+                    retrieval_ms=retrieval.retrieval_ms,
+                    rerank_ms=retrieval.rerank_ms,
+                    routing_ms=routing_ms,
+                    inference_ms=llm_ms,
+                    total_ms=total_ms,
+                ),
+            )
 
         raw_answer = normalize_nfc("".join(chunks).strip())
         grounding = await asyncio.to_thread(self.span_grounder.ground, q_nfc, raw_answer, parents)
@@ -319,8 +399,9 @@ class CascadeSmartRouter:
         question: str,
         *,
         top_k: int | None = None,
+        mode: RouterMode = "auto_router",
     ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
-        """Phát chuẩn 5 event SSE Combo 1: status, sources, token, citations, done."""
+        """Phát chuẩn 5 event SSE Combo 1 (hỗ trợ đủ `mode` và phục hồi an toàn khi LLM lỗi)."""
         q_nfc = normalize_nfc(question)
         t_total = time.perf_counter()
 
@@ -383,11 +464,20 @@ class CascadeSmartRouter:
 
         t_route = time.perf_counter()
         needs_synthesis = self.is_synthesis_query(q_nfc)
-        can_fast_path = (
-            self.router_cfg.enabled and self.extractive_reader is not None and not needs_synthesis
-        )
+        if mode == "rag_only":
+            can_fast_path = False
+            fallback_reason = "forced_rag_only"
+        elif mode == "extractive_only":
+            can_fast_path = self.extractive_reader is not None
+            fallback_reason = "forced_extractive_only"
+        else:
+            can_fast_path = (
+                self.router_cfg.enabled
+                and self.extractive_reader is not None
+                and not needs_synthesis
+            )
+            fallback_reason = "synthesis_query_rag" if needs_synthesis else "rag_default"
         routing_ms = round((time.perf_counter() - t_route) * 1000.0, 3)
-        fallback_reason = "synthesis_query_rag" if needs_synthesis else "rag_default"
 
         # Bước 2: Fast Path PhoBERT Extractive QA
         if can_fast_path and self.extractive_reader is not None:
@@ -426,12 +516,17 @@ class CascadeSmartRouter:
                     grounding_score=pred.confidence,
                 )
                 ans_text = f"{quote} [1]" if self.generator_cfg.require_inline_citations else quote
+                ext_reason = (
+                    "forced_extractive_only"
+                    if mode == "extractive_only"
+                    else "fast_path_extractive_qa"
+                )
                 yield (
                     "status",
                     {
                         "stage": "routed",
                         "route": "extractive",
-                        "reason": "fast_path_extractive_qa",
+                        "reason": ext_reason,
                     },
                 )
                 yield ("token", {"delta": ans_text})
@@ -445,8 +540,40 @@ class CascadeSmartRouter:
                     {
                         "answer": ans_text,
                         "route": "extractive",
-                        "routing_reason": "fast_path_extractive_qa",
+                        "routing_reason": ext_reason,
                         "is_abstained": False,
+                        "confidence": pred.confidence,
+                        "latency_ms": LatencyBreakdown(
+                            retrieval_ms=retrieval.retrieval_ms,
+                            rerank_ms=retrieval.rerank_ms,
+                            routing_ms=routing_ms,
+                            inference_ms=ext_ms,
+                            total_ms=total_ms,
+                        ).model_dump(mode="json"),
+                    },
+                )
+                return
+
+            if mode == "extractive_only" or (
+                pred.is_unanswerable and not self.router_cfg.escalate_on_no_answer
+            ):
+                abstention = self.generator_cfg.abstention_message
+                abs_reason = (
+                    "extractive_only_no_answer"
+                    if mode == "extractive_only"
+                    else "extractive_no_answer"
+                )
+                yield ("status", {"stage": "routed", "route": "abstain", "reason": abs_reason})
+                yield ("token", {"delta": abstention})
+                yield ("citations", {"citations": [], "grounding": None})
+                total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
+                yield (
+                    "done",
+                    {
+                        "answer": abstention,
+                        "route": "abstain",
+                        "routing_reason": abs_reason,
+                        "is_abstained": True,
                         "confidence": pred.confidence,
                         "latency_ms": LatencyBreakdown(
                             retrieval_ms=retrieval.retrieval_ms,
@@ -464,16 +591,72 @@ class CascadeSmartRouter:
                 if pred.is_unanswerable
                 else "fallback_after_extractive_low_confidence"
             )
+        elif mode == "extractive_only":
+            abstention = self.generator_cfg.abstention_message
+            yield (
+                "status",
+                {"stage": "routed", "route": "abstain", "reason": "extractive_only_no_reader"},
+            )
+            yield ("token", {"delta": abstention})
+            yield ("citations", {"citations": [], "grounding": None})
+            total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
+            yield (
+                "done",
+                {
+                    "answer": abstention,
+                    "route": "abstain",
+                    "routing_reason": "extractive_only_no_reader",
+                    "is_abstained": True,
+                    "confidence": 0.0,
+                    "latency_ms": LatencyBreakdown(
+                        retrieval_ms=retrieval.retrieval_ms,
+                        rerank_ms=retrieval.rerank_ms,
+                        routing_ms=routing_ms,
+                        total_ms=total_ms,
+                    ).model_dump(mode="json"),
+                },
+            )
+            return
 
-        # Bước 3: Fallback LLM Streaming + Span Grounding
+        # Bước 3: Fallback LLM Streaming + Span Grounding (bọc lỗi để luôn chốt `done`)
         yield ("status", {"stage": "routed", "route": "rag", "reason": fallback_reason})
         built_prompt = build_combo1_prompt(q_nfc, parents, self.generator_cfg)
         t_llm = time.perf_counter()
         chunks: list[str] = []
-        async for delta in self.llm_client.astream(built_prompt.messages, self.generator_cfg):
-            chunks.append(delta)
-            yield ("token", {"delta": delta})
+        stream_error: str | None = None
+        try:
+            async for delta in self._iter_llm_tokens(built_prompt):
+                chunks.append(delta)
+                yield ("token", {"delta": delta})
+        except Exception as exc:
+            stream_error = str(exc)
         llm_ms = round((time.perf_counter() - t_llm) * 1000.0, 3)
+
+        if stream_error is not None:
+            fallback_msg = self.generator_cfg.abstention_message
+            if not chunks:
+                yield ("token", {"delta": fallback_msg})
+            yield ("citations", {"citations": [], "grounding": None})
+            total_ms = round((time.perf_counter() - t_total) * 1000.0, 3)
+            yield (
+                "done",
+                {
+                    "answer": fallback_msg,
+                    "route": "abstain",
+                    "routing_reason": "llm_stream_error",
+                    "is_abstained": True,
+                    "confidence": 0.0,
+                    "error": stream_error,
+                    "latency_ms": LatencyBreakdown(
+                        retrieval_ms=retrieval.retrieval_ms,
+                        rerank_ms=retrieval.rerank_ms,
+                        routing_ms=routing_ms,
+                        inference_ms=llm_ms,
+                        total_ms=total_ms,
+                    ).model_dump(mode="json"),
+                },
+            )
+            return
 
         raw_answer = normalize_nfc("".join(chunks).strip())
         grounding = await asyncio.to_thread(self.span_grounder.ground, q_nfc, raw_answer, parents)
@@ -519,6 +702,12 @@ class CascadeSmartRouter:
             },
         )
 
-    def answer(self, question: str, *, top_k: int | None = None) -> CascadeQAResponse:
+    def answer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        mode: RouterMode = "auto_router",
+    ) -> CascadeQAResponse:
         """Tiện ích gọi đồng bộ cho CLI / script đánh giá."""
-        return asyncio.run(self.aanswer(question, top_k=top_k))
+        return asyncio.run(self.aanswer(question, top_k=top_k, mode=mode))

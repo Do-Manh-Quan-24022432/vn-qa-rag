@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -67,16 +68,20 @@ class BM25Retriever:
         self.cfg = bm25_cfg
         self.nlp_cfg = nlp_cfg
         self.segmenter = segmenter or create_word_segmenter(nlp_cfg)
+        self._lock = threading.RLock()
 
         self._chunks: list[Combo1ChildChunk] = []
         self._doc_term_freqs: list[Counter[str]] = []
         self._doc_lengths: list[int] = []
         self._doc_freq: Counter[str] = Counter()
         self._avgdl: float = 0.0
+        self._snapshot: tuple[
+            list[Combo1ChildChunk], list[Counter[str]], list[int], Counter[str], float
+        ] = (self._chunks, self._doc_term_freqs, self._doc_lengths, self._doc_freq, self._avgdl)
 
     @property
     def size(self) -> int:
-        return len(self._chunks)
+        return len(self._snapshot[0])
 
     def _tokenize(self, text: str) -> list[str]:
         return tokenize_for_bm25(
@@ -87,57 +92,66 @@ class BM25Retriever:
         )
 
     def fit(self, chunks: Sequence[Combo1ChildChunk]) -> int:
-        """Lập chỉ mục danh sách `Combo1ChildChunk` (gồm cả `hierarchy_path` và nội dung)."""
-        self._chunks = list(chunks)
-        self._doc_term_freqs = []
-        self._doc_lengths = []
-        self._doc_freq = Counter()
+        """Lập chỉ mục `Combo1ChildChunk` và tráo snapshot nguyên tử (an toàn đọc/ghi đồng thời)."""
+        new_chunks = list(chunks)
+        new_term_freqs: list[Counter[str]] = []
+        new_doc_lengths: list[int] = []
+        new_doc_freq: Counter[str] = Counter()
 
-        for chunk in self._chunks:
+        for chunk in new_chunks:
             searchable = (
                 f"{chunk.hierarchy_path} {chunk.text}" if chunk.hierarchy_path else chunk.text
             )
             tokens = self._tokenize(searchable)
             tf = Counter(tokens)
-            self._doc_term_freqs.append(tf)
-            self._doc_lengths.append(len(tokens))
+            new_term_freqs.append(tf)
+            new_doc_lengths.append(len(tokens))
             for term in tf:
-                self._doc_freq[term] += 1
+                new_doc_freq[term] += 1
 
-        self._avgdl = sum(self._doc_lengths) / len(self._doc_lengths) if self._doc_lengths else 0.0
-        return len(self._chunks)
+        new_avgdl = sum(new_doc_lengths) / len(new_doc_lengths) if new_doc_lengths else 0.0
+        snapshot = (new_chunks, new_term_freqs, new_doc_lengths, new_doc_freq, new_avgdl)
+        with self._lock:
+            self._chunks = new_chunks
+            self._doc_term_freqs = new_term_freqs
+            self._doc_lengths = new_doc_lengths
+            self._doc_freq = new_doc_freq
+            self._avgdl = new_avgdl
+            self._snapshot = snapshot
+        return len(new_chunks)
 
-    def _idf(self, term: str) -> float:
-        n_docs = len(self._chunks)
-        df = self._doc_freq.get(term, 0)
+    @staticmethod
+    def _idf_from_snapshot(term: str, n_docs: int, doc_freq: Counter[str]) -> float:
+        df = doc_freq.get(term, 0)
         if n_docs == 0 or df == 0:
             return 0.0
         return math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
 
     def search(self, query: str, *, top_k: int | None = None) -> list[ChildSearchHit]:
-        """Truy hồi top-k Child Chunks theo điểm Okapi BM25 tiếng Việt."""
-        if not self._chunks:
+        """Truy hồi top-k Child Chunks theo điểm Okapi BM25 tiếng Việt từ snapshot bất biến."""
+        chunks, doc_term_freqs, doc_lengths, doc_freq, avgdl = self._snapshot
+        if not chunks:
             return []
 
         k_limit = top_k if top_k is not None else self.cfg.top_k
         query_tokens = self._tokenize(normalize_nfc(query))
-        if not query_tokens or self._avgdl <= 0.0:
+        if not query_tokens or avgdl <= 0.0:
             return []
 
+        n_docs = len(chunks)
         k1 = self.cfg.k1
         b = self.cfg.b
         scored: list[tuple[float, Combo1ChildChunk]] = []
 
-        for chunk, tf, doc_len in zip(
-            self._chunks, self._doc_term_freqs, self._doc_lengths, strict=True
-        ):
+        for chunk, tf, doc_len in zip(chunks, doc_term_freqs, doc_lengths, strict=True):
             score = 0.0
-            norm = 1.0 - b + b * (doc_len / self._avgdl)
+            norm = 1.0 - b + b * (doc_len / avgdl)
             for term in query_tokens:
                 freq = tf.get(term, 0)
                 if freq <= 0:
                     continue
-                score += self._idf(term) * (freq * (k1 + 1.0)) / (freq + k1 * norm)
+                idf = self._idf_from_snapshot(term, n_docs, doc_freq)
+                score += idf * (freq * (k1 + 1.0)) / (freq + k1 * norm)
             if score > 0.0:
                 scored.append((score, chunk))
 
@@ -162,22 +176,22 @@ class BM25Retriever:
         ]
 
     def save(self, path: Path | str) -> Path:
-        """Lưu toàn bộ chỉ mục BM25 ra tệp JSON UTF-8 an toàn (không dùng pickle)."""
+        """Lưu toàn bộ chỉ mục BM25 ra tệp JSON UTF-8 gọn nhẹ (compact, tiết kiệm RAM/đĩa)."""
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        chunks, doc_term_freqs, doc_lengths, doc_freq, avgdl = self._snapshot
         payload = {
             "version": "combo1-bm25-v1",
             "segmenter": self.segmenter.name,
-            "avgdl": self._avgdl,
-            "doc_lengths": self._doc_lengths,
-            "doc_freq": dict(self._doc_freq),
-            "doc_term_freqs": [dict(tf) for tf in self._doc_term_freqs],
-            "chunks": [chunk.model_dump(mode="json") for chunk in self._chunks],
+            "avgdl": avgdl,
+            "doc_lengths": doc_lengths,
+            "doc_freq": dict(doc_freq),
+            "doc_term_freqs": [dict(tf) for tf in doc_term_freqs],
+            "chunks": [chunk.model_dump(mode="json") for chunk in chunks],
         }
-        out_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        with out_path.open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+            fh.write("\n")
         return out_path
 
     @classmethod
@@ -217,4 +231,11 @@ class BM25Retriever:
             {normalize_nfc(str(k)): int(v) for k, v in payload["doc_freq"].items()}
         )
         instance._avgdl = float(payload["avgdl"])
+        instance._snapshot = (
+            instance._chunks,
+            instance._doc_term_freqs,
+            instance._doc_lengths,
+            instance._doc_freq,
+            instance._avgdl,
+        )
         return instance

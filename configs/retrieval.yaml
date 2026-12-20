@@ -2,7 +2,7 @@ ingestion:
   preserve_markdown_tables: true
   repeat_table_header_on_split: true
   detect_vietnamese_hierarchy: true # Chương / Điều / Khoản / Điểm
-  parent_chunk_size: 1200
+  parent_chunk_size: 1400
   parent_chunk_overlap: 150
   child_chunk_size: 350
   child_chunk_overlap: 60
@@ -22,7 +22,7 @@ dense:
 
 qdrant:
   mode: "local" # local (nhúng trên đĩa/RAM) | server (Docker docker-compose.yml)
-  local_path: "qdrant_local"
+  local_path: "data/processed/qdrant_local"
   url: "http://localhost:6333"
   collection_name: "vn_qa_child_chunks"
   distance: "Cosine"

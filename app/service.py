@@ -310,14 +310,34 @@ class QAService:
 
         self._documents: dict[str, ParsedDoclingDocument] = {}
         self._chunked: dict[str, Combo1ChunkedDocument] = {}
+        self._hydrate_from_docstore()
 
         if load_default_tiny_doc:
             tiny_reg = cfg.resolve_path(cfg.base.paths.tiny_regulation_path)
-            if tiny_reg.is_file():
+            if tiny_reg.is_file() and normalize_nfc(tiny_reg.stem) not in self._documents:
                 self.ingest_file(tiny_reg)
 
         if vlsp_corpus_jsonl is not None and vlsp_corpus_jsonl.is_file():
             self.ingest_vlsp_jsonl(vlsp_corpus_jsonl)
+
+    def _hydrate_from_docstore(self) -> None:
+        """Khôi phục tài liệu & chỉ mục BM25/Dense từ SQLite Docstore sau khi khởi động lại."""
+        persisted_docs = self.docstore.list_documents()
+        if not persisted_docs:
+            return
+        with self._write_lock:
+            all_children = []
+            for doc in persisted_docs:
+                chunked = self.chunker.chunk(doc, persist_parents=False)
+                if not chunked.parents or not chunked.children:
+                    continue
+                self._documents[doc.doc_id] = doc
+                self._chunked[doc.doc_id] = chunked
+                all_children.extend(chunked.children)
+            if all_children:
+                self.retriever.bm25.fit(all_children)
+                if self.retriever.dense.store.count() < len(all_children):
+                    self.retriever.dense.index_children(all_children)
 
     def _should_use_bge_models(self) -> bool:
         mode = self.cfg.rag.runtime_backend
@@ -345,8 +365,11 @@ class QAService:
         return MockLexicalReranker(self.segmenter)
 
     def close(self) -> None:
-        """Đóng SQLite Parent Docstore và đẩy nốt trace Langfuse an toàn."""
+        """Đóng SQLite Parent Docstore, QdrantClient và đẩy nốt trace Langfuse an toàn."""
         self.tracer.flush()
+        store_close = getattr(self.retriever.dense.store, "close", None)
+        if callable(store_close):
+            store_close()
         self.docstore.close()
 
     async def aclose(self) -> None:
@@ -378,7 +401,7 @@ class QAService:
     def _resolve_default_llm_client(self) -> AsyncLLMClientProtocol:
         env = self.cfg.env
         if (
-            self.cfg.base.project.environment == "local_demo"
+            self.cfg.base.project.environment != "local_smoke"
             and (env.llm_base_url or env.llm_api_key)
             and self.cfg.generation.generator.provider
             in ("openai_compatible", "groq", "gemini", "openai", "ollama")
@@ -390,19 +413,18 @@ class QAService:
         )
 
     def _index_parsed_document(self, parsed_doc: ParsedDoclingDocument) -> DocumentSummary:
+        chunked = self.chunker.chunk(parsed_doc, persist_parents=False)
+        if not chunked.parents or not chunked.children:
+            raise ValueError(
+                f"Tài liệu '{parsed_doc.doc_id}' không có nội dung hợp lệ để lập chỉ mục."
+            )
+        # Tính embedding trước khi xóa bản cũ để lỗi mạng/embedder không làm mất dữ liệu đang chạy
+        vectors = self.retriever.dense.embed_children(chunked.children)
+
         with self._write_lock:
-            chunked = self.chunker.chunk(parsed_doc, persist_parents=False)
-            if not chunked.parents or not chunked.children:
-                raise ValueError(
-                    f"Tài liệu '{parsed_doc.doc_id}' không có nội dung hợp lệ để lập chỉ mục."
-                )
-
-            # Xóa dữ liệu cũ của riêng doc_id trên cả SQLite và Qdrant (tránh ghost vectors)
-            self.docstore.delete_doc(parsed_doc.doc_id)
             self.retriever.dense.store.delete_by_doc_id(parsed_doc.doc_id)
-
-            self.docstore.upsert_parents(chunked.parents)
-            self.retriever.dense.index_children(chunked.children)
+            self.retriever.dense.upsert_embedded_children(chunked.children, vectors)
+            self.docstore.replace_document(parsed_doc, chunked.parents)
 
             self._documents[parsed_doc.doc_id] = parsed_doc
             self._chunked[parsed_doc.doc_id] = chunked
@@ -424,21 +446,27 @@ class QAService:
         self,
         parsed_docs: Sequence[ParsedDoclingDocument],
     ) -> list[DocumentSummary]:
-        """Nạp hàng loạt văn bản đã phân tích (vd `vlsp2025-legal-corpus`) theo lô an toàn luồng."""
+        """Nạp hàng loạt văn bản đã phân tích (embed trước khi ghi để tránh mất dữ liệu khi lỗi)."""
+        prepared: list[tuple[ParsedDoclingDocument, Combo1ChunkedDocument, list[list[float]]]] = []
+        for parsed_doc in parsed_docs:
+            chunked = self.chunker.chunk(parsed_doc, persist_parents=False)
+            if not chunked.parents or not chunked.children:
+                continue
+            vectors = self.retriever.dense.embed_children(chunked.children)
+            prepared.append((parsed_doc, chunked, vectors))
+
         summaries: list[DocumentSummary] = []
+        if not prepared:
+            return summaries
+
         with self._write_lock:
-            new_children = []
-            for parsed_doc in parsed_docs:
-                chunked = self.chunker.chunk(parsed_doc, persist_parents=False)
-                if not chunked.parents or not chunked.children:
-                    continue
-                self.docstore.delete_doc(parsed_doc.doc_id)
+            for parsed_doc, chunked, vectors in prepared:
                 self.retriever.dense.store.delete_by_doc_id(parsed_doc.doc_id)
-                self.docstore.upsert_parents(chunked.parents)
+                self.retriever.dense.upsert_embedded_children(chunked.children, vectors)
+                self.docstore.replace_document(parsed_doc, chunked.parents)
 
                 self._documents[parsed_doc.doc_id] = parsed_doc
                 self._chunked[parsed_doc.doc_id] = chunked
-                new_children.extend(chunked.children)
                 summaries.append(
                     DocumentSummary(
                         doc_id=parsed_doc.doc_id,
@@ -451,10 +479,8 @@ class QAService:
                     )
                 )
 
-            if new_children:
-                self.retriever.dense.index_children(new_children)
-                all_children = [ch for cd in self._chunked.values() for ch in cd.children]
-                self.retriever.bm25.fit(all_children)
+            all_children = [ch for cd in self._chunked.values() for ch in cd.children]
+            self.retriever.bm25.fit(all_children)
         return summaries
 
     def ingest_vlsp_jsonl(
@@ -635,13 +661,25 @@ class QAService:
         for idx, word in enumerate(words):
             yield word + (" " if idx < len(words) - 1 else "")
 
-    async def aanswer(self, question: str, *, top_k: int | None = None) -> CascadeQAResponse:
-        """Trả lời bất đồng bộ qua CascadeSmartRouter Combo 1."""
-        return await self.router.aanswer(question, top_k=top_k)
+    async def aanswer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        mode: QueryMode = "auto_router",
+    ) -> CascadeQAResponse:
+        """Trả lời bất đồng bộ qua CascadeSmartRouter Combo 1 theo đúng `mode`."""
+        return await self.router.aanswer(question, top_k=top_k, mode=mode)
 
-    def answer(self, question: str, *, top_k: int | None = None) -> CascadeQAResponse:
+    def answer(
+        self,
+        question: str,
+        *,
+        top_k: int | None = None,
+        mode: QueryMode = "auto_router",
+    ) -> CascadeQAResponse:
         """Trả lời đồng bộ tiện lợi cho CLI và kiểm thử."""
-        return asyncio.run(self.aanswer(question, top_k=top_k))
+        return asyncio.run(self.aanswer(question, top_k=top_k, mode=mode))
 
     async def astream_query_events(
         self,

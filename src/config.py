@@ -611,15 +611,30 @@ def _read_yaml_file(path: Path) -> dict[str, Any]:
 
 def _apply_env_overrides(
     base: BaseConfig,
+    extractive: ExtractiveConfig,
     retrieval: RetrievalConfig,
     generation: GenerationConfig,
     rag: RAGConfig,
     env: EnvSettings,
-) -> tuple[BaseConfig, RetrievalConfig, GenerationConfig, RAGConfig]:
+) -> tuple[BaseConfig, ExtractiveConfig, RetrievalConfig, GenerationConfig, RAGConfig]:
     if env.app_env is not None:
         base = base.model_copy(
             update={"project": base.project.model_copy(update={"environment": env.app_env})}
         )
+        # Tự động bật bfloat16 khi chọn profile Colab A100
+        if env.app_env == "colab_a100":
+            extractive = extractive.model_copy(
+                update={
+                    "training": extractive.training.model_copy(update={"fp16": False, "bf16": True})
+                }
+            )
+            generation = generation.model_copy(
+                update={
+                    "qlora": generation.qlora.model_copy(
+                        update={"bnb_4bit_compute_dtype": "bfloat16"}
+                    )
+                }
+            )
 
     server_updates: dict[str, Any] = {}
     if env.api_base_url:
@@ -652,7 +667,7 @@ def _apply_env_overrides(
             update={"generator": generation.generator.model_copy(update=gen_updates)}
         )
 
-    return base, retrieval, generation, rag
+    return base, extractive, retrieval, generation, rag
 
 
 def load_config(
@@ -680,8 +695,8 @@ def load_config(
 
     if use_env_overrides:
         env = EnvSettings(_env_file=env_file) if env_file is not None else EnvSettings()
-        base, retrieval, generation, rag = _apply_env_overrides(
-            base, retrieval, generation, rag, env
+        base, extractive, retrieval, generation, rag = _apply_env_overrides(
+            base, extractive, retrieval, generation, rag, env
         )
     else:
         env = EnvSettings.model_construct()

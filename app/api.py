@@ -212,8 +212,12 @@ def create_app(service: QAService | None = None) -> FastAPI:
 
     @app.post("/api/v1/query", response_model=CascadeQAResponse)
     async def query_sync(payload: QueryStreamRequest) -> CascadeQAResponse:
-        """Endpoint đồng bộ JSON (tiện kiểm thử nhanh qua script / CLI)."""
-        return await _get_service().aanswer(payload.question, top_k=payload.top_k)
+        """Endpoint đồng bộ JSON (hỗ trợ đầy đủ `auto_router` / `extractive_only` / `rag_only`)."""
+        return await _get_service().aanswer(
+            payload.question,
+            top_k=payload.top_k,
+            mode=payload.mode,
+        )
 
     @app.post("/api/v1/feedback", response_model=FeedbackRecord)
     def submit_feedback(payload: FeedbackRequest) -> FeedbackRecord:

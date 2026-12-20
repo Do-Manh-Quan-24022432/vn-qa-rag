@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -204,6 +205,73 @@ def _build_quant_and_lora_configs(
     return bnb_cfg, lora_cfg
 
 
+def _build_sft_config_kwargs(
+    sft_config_cls: Any,
+    *,
+    cfg: AppConfig,
+    target_dir: Path,
+    overfit_only: bool,
+) -> dict[str, Any]:
+    """Tạo kwargs `trl.SFTConfig` tương thích cả `trl 0.12-0.14` (`max_seq_length`) và `0.15+`."""
+    qlora = cfg.generation.qlora
+    kwargs: dict[str, Any] = {
+        "output_dir": str(target_dir),
+        "num_train_epochs": 1 if overfit_only else qlora.num_train_epochs,
+        "max_steps": qlora.overfit_one_batch_steps if overfit_only else -1,
+        "per_device_train_batch_size": qlora.per_device_train_batch_size,
+        "gradient_accumulation_steps": 1 if overfit_only else qlora.gradient_accumulation_steps,
+        "learning_rate": qlora.learning_rate,
+        "logging_steps": 1 if overfit_only else qlora.logging_steps,
+        "save_strategy": "no" if overfit_only else qlora.save_strategy,
+        "fp16": qlora.bnb_4bit_compute_dtype == "float16",
+        "bf16": qlora.bnb_4bit_compute_dtype == "bfloat16",
+        "seed": cfg.base.project.seed,
+        "dataset_text_field": "text",
+        "gradient_checkpointing": qlora.gradient_checkpointing,
+        "report_to": "none",
+    }
+    try:
+        params = inspect.signature(sft_config_cls.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "max_length" in params:
+        kwargs["max_length"] = qlora.max_seq_length
+    elif "max_seq_length" in params:
+        kwargs["max_seq_length"] = qlora.max_seq_length
+    else:
+        kwargs["max_length"] = qlora.max_seq_length
+    return kwargs
+
+
+def _build_sft_trainer_kwargs(
+    sft_trainer_cls: Any,
+    *,
+    model: Any,
+    sft_args: Any,
+    train_dataset: Any,
+    peft_config: Any,
+    tokenizer: Any,
+) -> dict[str, Any]:
+    """Tạo kwargs cho `trl.SFTTrainer` tương thích cả `processing_class` và `tokenizer`."""
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "args": sft_args,
+        "train_dataset": train_dataset,
+        "peft_config": peft_config,
+    }
+    try:
+        params = inspect.signature(sft_trainer_cls.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "processing_class" in params:
+        kwargs["processing_class"] = tokenizer
+    elif "tokenizer" in params:
+        kwargs["tokenizer"] = tokenizer
+    else:
+        kwargs["processing_class"] = tokenizer
+    return kwargs
+
+
 def run_qlora_training(
     cfg: AppConfig,
     *,
@@ -257,29 +325,23 @@ def run_qlora_training(
     hf_ds = datasets.Dataset.from_list([_render(r) for r in records])
 
     sft_args = trl.SFTConfig(
-        output_dir=str(target_dir),
-        num_train_epochs=1 if overfit_only else qlora.num_train_epochs,
-        max_steps=qlora.overfit_one_batch_steps if overfit_only else -1,
-        per_device_train_batch_size=qlora.per_device_train_batch_size,
-        gradient_accumulation_steps=1 if overfit_only else qlora.gradient_accumulation_steps,
-        learning_rate=qlora.learning_rate,
-        logging_steps=1 if overfit_only else qlora.logging_steps,
-        save_strategy="no" if overfit_only else qlora.save_strategy,
-        fp16=qlora.bnb_4bit_compute_dtype == "float16",
-        bf16=qlora.bnb_4bit_compute_dtype == "bfloat16",
-        seed=cfg.base.project.seed,
-        dataset_text_field="text",
-        max_length=qlora.max_seq_length,
-        gradient_checkpointing=qlora.gradient_checkpointing,
-        report_to="none",
+        **_build_sft_config_kwargs(
+            trl.SFTConfig,
+            cfg=cfg,
+            target_dir=target_dir,
+            overfit_only=overfit_only,
+        )
     )
 
     trainer = trl.SFTTrainer(
-        model=model,
-        args=sft_args,
-        train_dataset=hf_ds,
-        peft_config=lora_cfg,
-        processing_class=tokenizer,
+        **_build_sft_trainer_kwargs(
+            trl.SFTTrainer,
+            model=model,
+            sft_args=sft_args,
+            train_dataset=hf_ds,
+            peft_config=lora_cfg,
+            tokenizer=tokenizer,
+        )
     )
     trainer.train()
 

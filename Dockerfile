@@ -9,8 +9,8 @@ WORKDIR /app
 
 RUN pip install --no-cache-dir uv
 
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --extra app
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project --extra app --extra docker
 
 COPY configs ./configs
 COPY data/tiny ./data/tiny
@@ -18,7 +18,7 @@ COPY src ./src
 COPY app ./app
 COPY scripts ./scripts
 
-RUN mkdir -p data/processed outputs/eval_logs
+RUN uv sync --frozen --no-dev --extra app --extra docker && mkdir -p data/processed outputs/eval_logs
 
 EXPOSE 8000 8501
 

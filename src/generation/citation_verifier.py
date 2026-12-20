@@ -24,6 +24,42 @@ _ABSTENTION_HINTS = (
     "tài liệu không đề cập",
     "không được đề cập",
 )
+MONEY_QUERY_HINTS: tuple[str, ...] = (
+    "lệ phí",
+    "chi phí",
+    "mức phí",
+    "bao nhiêu tiền",
+    "giá tiền",
+    "số tiền",
+    "đồng",
+    "vnđ",
+    "vnd",
+)
+MONEY_CONTEXT_HINTS: tuple[str, ...] = (
+    "lệ phí",
+    "chi phí",
+    "mức phí",
+    "miễn phí",
+    "tiền",
+    "đồng",
+    "vnđ",
+    "vnd",
+    "triệu",
+    "nghìn",
+    "ngàn",
+)
+
+
+def is_money_query(question: str) -> bool:
+    """Kiểm tra câu hỏi có hỏi về mức tiền/lệ phí/chi phí hay không."""
+    q_lower = normalize_nfc(question).lower()
+    return any(hint in q_lower for hint in MONEY_QUERY_HINTS)
+
+
+def has_money_context(text: str) -> bool:
+    """Kiểm tra đoạn văn bản có chứa bằng chứng về tiền/lệ phí/miễn phí hay không."""
+    t_lower = normalize_nfc(text).lower()
+    return any(hint in t_lower for hint in MONEY_CONTEXT_HINTS)
 
 
 class VerifiedCitation(BaseModel):

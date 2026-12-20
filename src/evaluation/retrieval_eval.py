@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -68,6 +70,32 @@ class Combo1RetrievalBenchmarkReport(BaseModel):
     markdown_report_path: str | None = None
 
 
+@lru_cache(maxsize=2048)
+def _compile_boundary_pattern(token: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![^\W_]){re.escape(token)}(?![^\W_])")
+
+
+def _part_matches_with_boundary(part: str, raw_haystack: str, folded_haystack: str) -> bool:
+    """So khớp chính xác theo biên chữ-số tiếng Việt (tránh `Điều 1` khớp nhầm `Điều 10`)."""
+    p_lower = normalize_nfc(part).strip().lower()
+    if not p_lower:
+        return False
+    p_folded = p_lower.replace("/", "_").replace("đ", "d")
+    if _compile_boundary_pattern(p_lower).search(raw_haystack):
+        return True
+    return _compile_boundary_pattern(p_folded).search(folded_haystack) is not None
+
+
+def target_matches_haystack(target: str, haystack: str) -> bool:
+    """Kiểm tra nhãn đích (hỗ trợ nhãn tổ hợp `doc_id::Điều X`) có khớp `haystack` theo biên từ."""
+    h_lower = normalize_nfc(haystack).lower()
+    h_folded = h_lower.replace("/", "_").replace("đ", "d")
+    parts = [p.strip() for p in target.split("::") if p.strip()]
+    if not parts:
+        return False
+    return all(_part_matches_with_boundary(part, h_lower, h_folded) for part in parts)
+
+
 def _resolve_parent_target_key(
     parent: ExpandedParentResult,
     relevant_targets: Sequence[str],
@@ -75,12 +103,9 @@ def _resolve_parent_target_key(
     """Ánh xạ `ExpandedParentResult` sang nhãn đích (`parent_id`, `hierarchy_path`, `doc_id`)."""
     if parent.parent_id in relevant_targets:
         return parent.parent_id
-    haystack = normalize_nfc(f"{parent.hierarchy_path} {parent.doc_id}").lower()
-    haystack_norm = haystack.replace("/", "_").replace("đ", "d")
+    haystack = f"{parent.hierarchy_path} {parent.doc_id}"
     for target in relevant_targets:
-        t_lower = normalize_nfc(target).lower()
-        t_norm = t_lower.replace("/", "_").replace("đ", "d")
-        if t_lower in haystack or t_norm in haystack_norm:
+        if target_matches_haystack(target, haystack):
             return target
     return parent.parent_id
 

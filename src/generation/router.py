@@ -23,7 +23,12 @@ from src.extractive.dataset import (
 )
 from src.extractive.model import TrainableExtractiveModelProtocol
 from src.extractive.predictor import ExtractivePrediction, postprocess_extractive_predictions
-from src.generation.citation_verifier import CitationVerificationResult, VerifiedCitation
+from src.generation.citation_verifier import (
+    CitationVerificationResult,
+    VerifiedCitation,
+    has_money_context,
+    is_money_query,
+)
 from src.generation.generator import VerifiableRAGGenerator
 from src.ingestion.text_utils import (
     WordSegmenter,
@@ -37,30 +42,6 @@ _FACT_SPAN_RE = re.compile(
     r"\d+(?:[.,]\d+)?\s*(?:%|năm\s+học|năm|học\s+kỳ|tín\s+chỉ|ngày\s+làm\s+việc|ngày|lần|điểm|cuốn|triệu\s+đồng|nghìn\s+đồng|đồng|vnđ|vnd|triệu|nghìn)"
     r"|\d+[.,]\d+",
     re.IGNORECASE,
-)
-_MONEY_QUERY_HINTS = (
-    "lệ phí",
-    "chi phí",
-    "mức phí",
-    "bao nhiêu tiền",
-    "giá tiền",
-    "số tiền",
-    "đồng",
-    "vnđ",
-    "vnd",
-)
-_MONEY_CONTEXT_HINTS = (
-    "lệ phí",
-    "chi phí",
-    "mức phí",
-    "miễn phí",
-    "tiền",
-    "đồng",
-    "vnđ",
-    "vnd",
-    "triệu",
-    "nghìn",
-    "ngàn",
 )
 
 
@@ -132,15 +113,14 @@ class SmokeHeuristicExtractiveReader:
             return self._no_answer(example_id)
 
         q_lower = q_nfc.lower()
-        asks_money = any(hint in q_lower for hint in _MONEY_QUERY_HINTS)
+        asks_money = is_money_query(q_nfc)
 
         best_span: tuple[float, int, int, str] | None = None
         for sentence_match in re.finditer(r"(?:[^\n.]|\.(?=\d))+(?:\.|$)", c_nfc):
             sent_text = sentence_match.group(0).strip()
             if not sent_text or sent_text.startswith("#") or sent_text.startswith("|"):
                 continue
-            sent_lower = sent_text.lower()
-            if asks_money and not any(hint in sent_lower for hint in _MONEY_CONTEXT_HINTS):
+            if asks_money and not has_money_context(sent_text):
                 continue
             s_tokens = set(tokenize_for_bm25(sent_text, self.segmenter, lowercase=True))
             overlap = len(q_content & s_tokens) / len(q_content)

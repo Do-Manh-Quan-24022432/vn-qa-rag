@@ -669,6 +669,23 @@ def split_vlsp_qa_deterministic(
     return train_split, val_split, test_split
 
 
+def _build_vlsp_composite_targets(cited_law_refs: Sequence[str]) -> list[str]:
+    """Tạo nhãn đích chính xác cho VLSP 2025: ghép `Số_hiệu::Điều X` khi mẫu trích đúng 1 luật."""
+    doc_refs = [r for r in cited_law_refs if _DOC_IDENTITY_RE.fullmatch(r)]
+    dieu_refs = [r for r in cited_law_refs if _DIEU_REF_RE.fullmatch(r)]
+    chuong_refs = [r for r in cited_law_refs if _CHUONG_REF_RE.fullmatch(r)]
+
+    if len(doc_refs) == 1 and dieu_refs:
+        return [f"{doc_refs[0]}::{d}" for d in dieu_refs]
+    if len(doc_refs) > 1:
+        return list(doc_refs)
+    if dieu_refs:
+        return dieu_refs
+    if len(doc_refs) == 1 and chuong_refs:
+        return [f"{doc_refs[0]}::{c}" for c in chuong_refs]
+    return chuong_refs or doc_refs or list(cited_law_refs)
+
+
 def vlsp_samples_to_retrieval_cases(
     samples: Sequence[VLSP2025QASample],
     *,
@@ -676,16 +693,14 @@ def vlsp_samples_to_retrieval_cases(
 ) -> list[Combo1RetrievalBenchmarkCase]:
     """Chuyển mẫu VLSP QA có tham chiếu pháp lý thành ca đánh giá Retrieval M3.
 
-    Ưu tiên mục tiêu ở cấp độ `Điều` (khớp đúng độ hạt Parent Chunk) để tránh làm méo
-    `Recall@1` khi câu trả lời đồng thời nhắc cả số hiệu văn bản lẫn điều luật.
+    Khi mẫu vừa nêu số hiệu văn bản vừa nêu `Điều`, ghép thành nhãn tổ hợp `DocIdentity::Điều X`
+    để bắt buộc truy hồi đúng cả văn bản luật lẫn điều khoản (tránh false positive chéo luật).
     """
     cases: list[Combo1RetrievalBenchmarkCase] = []
     for s in samples:
         if not s.cited_law_refs:
             continue
-        dieu_refs = [r for r in s.cited_law_refs if _DIEU_REF_RE.fullmatch(r)]
-        chuong_refs = [r for r in s.cited_law_refs if _CHUONG_REF_RE.fullmatch(r)]
-        targets = dieu_refs or chuong_refs or list(s.cited_law_refs)
+        targets = _build_vlsp_composite_targets(s.cited_law_refs)
         cases.append(
             Combo1RetrievalBenchmarkCase(
                 query_id=s.sample_id,
@@ -711,7 +726,7 @@ def vlsp_samples_to_rag_eval_cases(
                 sample_id=s.sample_id,
                 question=s.question,
                 reference_answer=s.answer,
-                expected_targets=s.cited_law_refs,
+                expected_targets=_build_vlsp_composite_targets(s.cited_law_refs),
                 is_unanswerable=False,
             )
         )

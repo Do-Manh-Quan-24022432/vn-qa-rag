@@ -462,8 +462,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-eval-samples", type=int, default=None)
     parser.add_argument("--output-dir", type=Path, default=None, help="Thư mục lưu checkpoint")
     parser.add_argument("--checkpoint", type=str, default=None, help="Checkpoint để đánh giá")
+    parser.add_argument(
+        "--threshold-file",
+        type=Path,
+        default=None,
+        help="Tệp threshold.json đã tối ưu trên validation dùng khi --mode eval (tránh leakage).",
+    )
+    parser.add_argument(
+        "--tune-threshold",
+        action="store_true",
+        help="Ép quét lại no_answer_threshold trên tập eval (KHÔNG khuyến nghị cho tập test).",
+    )
     parser.add_argument("--device", type=str, default=None, help="Thiết bị (cuda | cpu)")
     return parser
+
+
+def resolve_eval_threshold(
+    cfg: AppConfig,
+    *,
+    checkpoint: str | None = None,
+    threshold_file: Path | None = None,
+    tune_threshold_flag: bool = False,
+    eval_split: str | None = None,
+) -> tuple[float, bool, str]:
+    """Xác định ngưỡng No-Answer cho `--mode eval` tránh rò rỉ nhãn tập `test`."""
+    candidate_file: Path | None = threshold_file
+    source_label = "cli_threshold_file"
+    if candidate_file is None and checkpoint:
+        ckpt_thr = Path(checkpoint) / "threshold.json"
+        if ckpt_thr.is_file():
+            candidate_file = ckpt_thr
+            source_label = "checkpoint_threshold_json"
+
+    if candidate_file is not None:
+        if not candidate_file.is_file():
+            raise FileNotFoundError(f"Không tìm thấy tệp threshold.json: {candidate_file}")
+        raw = json.loads(candidate_file.read_text(encoding="utf-8"))
+        saved_thr = float(raw["best_threshold"])
+        return saved_thr, bool(tune_threshold_flag), source_label
+
+    is_test_split = eval_split == cfg.base.datasets.extractive.test_split
+    should_tune = True if tune_threshold_flag else (not is_test_split)
+    label = "tuned_on_eval_split" if should_tune else "config_default"
+    return cfg.extractive.no_answer.threshold, should_tune, label
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -495,6 +536,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.mode == "eval":
+        split_name: str | None = None
         if args.use_hf_dataset:
             split_name = args.eval_split or cfg.base.datasets.extractive.validation_split
             examples = load_hf_viquad2_split(
@@ -507,22 +549,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             examples = load_viquad2_examples(eval_file)
             if args.max_eval_samples is not None:
                 examples = examples[: args.max_eval_samples]
-        model, tokenizer = load_hf_extractive_model_and_tokenizer(
+
+        resolved_thr, should_tune, thr_source = resolve_eval_threshold(
             cfg,
+            checkpoint=args.checkpoint,
+            threshold_file=args.threshold_file,
+            tune_threshold_flag=args.tune_threshold,
+            eval_split=split_name,
+        )
+        eval_cfg = cfg.model_copy(
+            update={
+                "extractive": cfg.extractive.model_copy(
+                    update={
+                        "no_answer": cfg.extractive.no_answer.model_copy(
+                            update={"threshold": resolved_thr}
+                        )
+                    }
+                )
+            }
+        )
+        model, tokenizer = load_hf_extractive_model_and_tokenizer(
+            eval_cfg,
             model_path_or_id=args.checkpoint,
             device=args.device,
         )
+        split_tag = split_name or "local"
         eval_res, _, sweep = evaluate_extractive_model(
             model,
             tokenizer,
             examples,
-            cfg,
-            tune_threshold=True,
-            log_dir=cfg.resolve_path(cfg.base.paths.eval_log_dir),
+            eval_cfg,
+            tune_threshold=should_tune,
+            log_dir=eval_cfg.resolve_path(eval_cfg.base.paths.eval_log_dir),
+            run_id=f"extractive_eval_{split_tag}_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}",
+            milestone=f"milestone_2_eval_{split_tag}",
         )
         payload = {
             "eval_result": eval_res.model_dump(mode="json"),
-            "best_threshold": sweep.best_threshold if sweep else cfg.extractive.no_answer.threshold,
+            "best_threshold": sweep.best_threshold if sweep else resolved_thr,
+            "threshold_source": "tuned_on_eval_split" if sweep else thr_source,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0

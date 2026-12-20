@@ -229,6 +229,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output["retrieval_eval"] = report.model_dump(mode="json")
     finally:
         retriever.docstore.close()
+        store_close = getattr(retriever.dense.store, "close", None)
+        if callable(store_close):
+            store_close()
 
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0

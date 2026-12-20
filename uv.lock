@@ -3939,6 +3939,8 @@ name = "vn-qa-rag"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
+    { name = "numpy" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pyvi" },
@@ -3953,10 +3955,12 @@ app = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 dev = [
-    { name = "httpx" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+]
+docker = [
+    { name = "qdrant-client" },
 ]
 eval = [
     { name = "openai" },
@@ -3965,7 +3969,6 @@ eval = [
 ml = [
     { name = "accelerate" },
     { name = "datasets" },
-    { name = "numpy" },
     { name = "torch" },
     { name = "transformers" },
 ]
@@ -3986,8 +3989,8 @@ requires-dist = [
     { name = "bitsandbytes", marker = "extra == 'qlora'", specifier = ">=0.44" },
     { name = "datasets", marker = "extra == 'ml'", specifier = ">=3.0" },
     { name = "fastapi", marker = "extra == 'app'", specifier = ">=0.115" },
-    { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.28" },
-    { name = "numpy", marker = "extra == 'ml'", specifier = ">=1.26" },
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "numpy", specifier = ">=1.26" },
     { name = "openai", marker = "extra == 'eval'", specifier = ">=1.55" },
     { name = "peft", marker = "extra == 'qlora'", specifier = ">=0.13" },
     { name = "pydantic", specifier = ">=2.9,<3.0" },
@@ -3997,6 +4000,7 @@ requires-dist = [
     { name = "python-multipart", marker = "extra == 'app'", specifier = ">=0.0.12" },
     { name = "pyvi", specifier = ">=0.1.1" },
     { name = "pyyaml", specifier = ">=6.0.2" },
+    { name = "qdrant-client", marker = "extra == 'docker'", specifier = ">=1.12" },
     { name = "qdrant-client", marker = "extra == 'rag'", specifier = ">=1.12" },
     { name = "ragas", marker = "extra == 'eval'", specifier = ">=0.2" },
     { name = "rank-bm25", marker = "extra == 'rag'", specifier = ">=0.2.2" },
@@ -4008,7 +4012,7 @@ requires-dist = [
     { name = "trl", marker = "extra == 'qlora'", specifier = ">=0.12" },
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'app'", specifier = ">=0.32" },
 ]
-provides-extras = ["dev", "ml", "rag", "qlora", "eval", "app"]
+provides-extras = ["dev", "ml", "rag", "qlora", "eval", "app", "docker"]
 
 [[package]]
 name = "watchfiles"

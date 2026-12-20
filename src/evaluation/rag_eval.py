@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.config import AppConfig
 from src.evaluation.logger import RegressionJSONLLogger
+from src.evaluation.retrieval_eval import target_matches_haystack
 from src.generation.citation_verifier import (
     compute_grounding_support,
     is_abstention_answer,
@@ -121,8 +122,8 @@ def compute_answer_relevancy_score(
 
 
 def _parent_matches_tags(section_path: str, dieu: str | None, expected_tags: Sequence[str]) -> bool:
-    haystack = normalize_nfc(f"{section_path} {dieu or ''}").lower()
-    return any(normalize_nfc(tag).lower() in haystack for tag in expected_tags)
+    haystack = f"{section_path} {dieu or ''}"
+    return any(target_matches_haystack(tag, haystack) for tag in expected_tags)
 
 
 def evaluate_rag_responses(
@@ -424,8 +425,8 @@ def _combo1_parent_matches_targets(
 ) -> bool:
     if parent.parent_id in expected_targets:
         return True
-    haystack = normalize_nfc(f"{parent.hierarchy_path} {parent.doc_id}").lower()
-    return any(normalize_nfc(tag).lower() in haystack for tag in expected_targets)
+    haystack = f"{parent.hierarchy_path} {parent.doc_id}"
+    return any(target_matches_haystack(tag, haystack) for tag in expected_targets)
 
 
 def compute_context_recall_score(

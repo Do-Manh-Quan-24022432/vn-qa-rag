@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import itertools
+import threading
 import uuid
 import zlib
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -155,14 +157,18 @@ def _child_id_to_uuid(chunk_id: str) -> str:
 
 
 class InMemoryQdrantChildStore:
-    """Kho vector nhẹ trong RAM tuân thủ đúng hợp đồng payload Qdrant Combo 1 cho unit test."""
+    """Kho vector nhẹ trong RAM tuân thủ hợp đồng payload Qdrant và an toàn đọc/ghi đồng thời."""
 
     def __init__(self, *, distance: DistanceMetric = "Cosine") -> None:
         self.distance = distance
+        self._lock = threading.RLock()
         self._chunks: dict[str, Combo1ChildChunk] = {}
         self._vectors: dict[str, np.ndarray] = {}
 
     def ensure_collection(self) -> None:
+        return None
+
+    def close(self) -> None:
         return None
 
     def upsert_children(
@@ -172,31 +178,46 @@ class InMemoryQdrantChildStore:
     ) -> int:
         if len(chunks) != len(vectors):
             raise ValueError("Số lượng Child Chunks và vectors phải bằng nhau khi upsert.")
-        for chunk, vec in zip(chunks, vectors, strict=True):
-            self._chunks[chunk.chunk_id] = chunk
-            self._vectors[chunk.chunk_id] = np.asarray(vec, dtype=np.float32)
-        return len(chunks)
+        prepared = [
+            (chunk, np.asarray(vec, dtype=np.float32))
+            for chunk, vec in zip(chunks, vectors, strict=True)
+        ]
+        with self._lock:
+            for chunk, arr in prepared:
+                self._chunks[chunk.chunk_id] = chunk
+                self._vectors[chunk.chunk_id] = arr
+        return len(prepared)
 
     def delete_by_doc_id(self, doc_id: str) -> int:
         target = normalize_nfc(doc_id)
-        to_remove = [cid for cid, ch in self._chunks.items() if ch.doc_id == target]
-        for cid in to_remove:
-            self._chunks.pop(cid, None)
-            self._vectors.pop(cid, None)
+        with self._lock:
+            to_remove = [cid for cid, ch in self._chunks.items() if ch.doc_id == target]
+            for cid in to_remove:
+                self._chunks.pop(cid, None)
+                self._vectors.pop(cid, None)
         return len(to_remove)
 
     def count(self) -> int:
-        return len(self._chunks)
+        with self._lock:
+            return len(self._chunks)
 
     def search(self, query_vector: Sequence[float], *, top_k: int) -> list[ChildSearchHit]:
-        if not self._chunks or top_k <= 0:
+        if top_k <= 0:
             return []
+        with self._lock:
+            if not self._chunks:
+                return []
+            snapshot = [
+                (self._chunks[cid], vec)
+                for cid, vec in self._vectors.items()
+                if cid in self._chunks
+            ]
 
         q = np.asarray(query_vector, dtype=np.float32)
         q_norm = float(np.linalg.norm(q))
         scored: list[tuple[float, Combo1ChildChunk]] = []
 
-        for cid, vec in self._vectors.items():
+        for chunk, vec in snapshot:
             if self.distance == "Cosine":
                 v_norm = float(np.linalg.norm(vec))
                 denom = q_norm * v_norm
@@ -205,7 +226,7 @@ class InMemoryQdrantChildStore:
                 score = float(np.dot(q, vec))
             else:
                 score = -float(np.linalg.norm(q - vec))
-            scored.append((score, self._chunks[cid]))
+            scored.append((score, chunk))
 
         scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
         return [
@@ -248,6 +269,7 @@ class QdrantChildStore:
         self._project_root = project_root
         self._in_memory = in_memory
         self._client: Any | None = client
+        self._owns_client: bool = client is None
         self._models: Any | None = models_module
         self._collection_ready = False
 
@@ -297,6 +319,16 @@ class QdrantChildStore:
 
     def ensure_collection(self) -> None:
         self._ensure_client()
+
+    def close(self, *, force: bool = False) -> None:
+        """Đóng QdrantClient nội bộ để giải phóng file lock (không đóng client tiêm từ ngoài)."""
+        if self._client is not None and (self._owns_client or force):
+            close_fn = getattr(self._client, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
+            self._client = None
+            self._collection_ready = False
 
     def upsert_children(
         self,
@@ -406,6 +438,36 @@ class DenseChildRetriever:
         self.embedder = embedder
         self.store = store
         self.cfg = dense_cfg
+
+    def embed_children(self, chunks: Sequence[Combo1ChildChunk]) -> list[list[float]]:
+        """Tạo vector embedding theo batch trước khi thay thế dữ liệu cũ (tránh xóa dở khi lỗi)."""
+        if not chunks:
+            return []
+        batch_size = max(1, self.cfg.upsert_batch_size)
+        vectors: list[list[float]] = []
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            texts = [f"{c.hierarchy_path}\n{c.text}" if c.hierarchy_path else c.text for c in batch]
+            vectors.extend(self.embedder.embed_documents(texts))
+        return vectors
+
+    def upsert_embedded_children(
+        self,
+        chunks: Sequence[Combo1ChildChunk],
+        vectors: Sequence[Sequence[float]],
+    ) -> int:
+        """Ghi các vector đã mã hóa vào Qdrant theo từng batch `upsert_batch_size`."""
+        if not chunks:
+            return 0
+        self.store.ensure_collection()
+        batch_size = max(1, self.cfg.upsert_batch_size)
+        total = 0
+        for start in range(0, len(chunks), batch_size):
+            total += self.store.upsert_children(
+                chunks[start : start + batch_size],
+                vectors[start : start + batch_size],
+            )
+        return total
 
     def index_children(self, chunks: Sequence[Combo1ChildChunk]) -> int:
         if not chunks:

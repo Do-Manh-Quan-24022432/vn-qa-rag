@@ -211,6 +211,10 @@ def test_colab_notebooks_nbformat_45_schema_and_safety(
 
         for cell in nb["cells"]:
             if cell["cell_type"] == "code":
+                assert cell.get("outputs") == [], f"Notebook {nb_name} còn outputs cũ chưa xóa"
+                assert cell.get("execution_count") is None, (
+                    f"Notebook {nb_name} còn execution_count cũ chưa reset"
+                )
                 ast.parse("".join(cell["source"]))
 
         joined = "\n".join("".join(cell["source"]) for cell in nb["cells"])

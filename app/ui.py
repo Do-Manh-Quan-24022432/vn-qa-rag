@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -10,6 +11,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 from src.config import AppConfig, load_config
 
@@ -34,9 +36,22 @@ def create_ui_app(
         pool=10.0,
     )
 
+    shared_client_state: dict[str, httpx.AsyncClient | None] = {"client": None}
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        client = httpx.AsyncClient(transport=transport, timeout=stream_timeout)
+        shared_client_state["client"] = client
+        try:
+            yield
+        finally:
+            await client.aclose()
+            shared_client_state["client"] = None
+
     ui_app = FastAPI(
         title="Verifiable & Adaptive Vietnamese QA — Demo UI",
         version="1.0.0",
+        lifespan=lifespan,
     )
     ui_app.state.api_base_url = upstream_base
     ui_app.state.proxy_timeout_seconds = proxy_timeout
@@ -65,10 +80,16 @@ def create_ui_app(
             if k.lower() not in {"host", "content-length", "connection"}
         }
 
-        # SSE streaming proxy cho `/api/v1/query/stream`: mở kết nối trước để giữ nguyên status code
+        # SSE streaming proxy: ưu tiên dùng shared pool trong lifespan & dọn dẹp kể cả khi ngắt sớm
         if target_path.rstrip("/").endswith("query/stream"):
             body = await request.body()
-            client = httpx.AsyncClient(transport=transport, timeout=stream_timeout)
+            pooled = shared_client_state["client"]
+            use_pooled = pooled is not None and not pooled.is_closed
+            client = (
+                pooled
+                if use_pooled
+                else httpx.AsyncClient(transport=transport, timeout=stream_timeout)
+            )
             try:
                 req = client.build_request(
                     request.method,
@@ -78,35 +99,62 @@ def create_ui_app(
                 )
                 upstream_resp = await client.send(req, stream=True)
             except Exception as exc:
-                await client.aclose()
+                if not use_pooled:
+                    await client.aclose()
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail=f"Không thể kết nối tới API backend: {exc}",
                 ) from exc
+
+            cleaned = False
+
+            async def _cleanup_sse() -> None:
+                nonlocal cleaned
+                if cleaned:
+                    return
+                cleaned = True
+                await upstream_resp.aclose()
+                if not use_pooled:
+                    await client.aclose()
 
             async def _stream_upstream() -> AsyncIterator[bytes]:
                 try:
                     async for chunk in upstream_resp.aiter_bytes():
                         yield chunk
                 finally:
-                    await upstream_resp.aclose()
-                    await client.aclose()
+                    await _cleanup_sse()
 
             media_type = upstream_resp.headers.get("content-type") or "text/event-stream"
             return StreamingResponse(
                 _stream_upstream(),
                 status_code=upstream_resp.status_code,
                 media_type=media_type,
+                background=BackgroundTask(_cleanup_sse),
             )
 
-        # Streaming request body cho upload/JSON tránh nhân đôi RAM ở container UI
-        async with httpx.AsyncClient(transport=transport, timeout=stream_timeout) as client:
-            upstream_resp = await client.request(
-                request.method,
-                url,
-                headers=forward_headers,
-                content=request.stream(),
-            )
+        # Streaming request body cho upload/JSON (dùng shared connection pool trong lifespan)
+        pooled = shared_client_state["client"]
+        try:
+            if pooled is not None and not pooled.is_closed:
+                upstream_resp = await pooled.request(
+                    request.method,
+                    url,
+                    headers=forward_headers,
+                    content=request.stream(),
+                )
+            else:
+                async with httpx.AsyncClient(transport=transport, timeout=stream_timeout) as client:
+                    upstream_resp = await client.request(
+                        request.method,
+                        url,
+                        headers=forward_headers,
+                        content=request.stream(),
+                    )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Không thể kết nối tới API backend: {exc}",
+            ) from exc
         return Response(
             content=upstream_resp.content,
             status_code=upstream_resp.status_code,

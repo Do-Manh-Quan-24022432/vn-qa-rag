@@ -9,6 +9,8 @@ description = "Hệ thống Hỏi đáp Tiếng Việt: Extractive QA tích hợ
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx>=0.28",
+    "numpy>=1.26",
     "pydantic>=2.9,<3.0",
     "pydantic-settings>=2.6,<3.0",
     "pyyaml>=6.0.2",
@@ -20,14 +22,12 @@ dev = [
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "ruff>=0.8",
-    "httpx>=0.28",
 ]
 ml = [
     "torch>=2.4",
     "transformers>=4.46",
     "datasets>=3.0",
     "accelerate>=1.0",
-    "numpy>=1.26",
 ]
 rag = [
     "qdrant-client>=1.12",
@@ -48,6 +48,9 @@ app = [
     "uvicorn[standard]>=0.32",
     "sse-starlette>=2.1",
     "python-multipart>=0.0.12",
+]
+docker = [
+    "qdrant-client>=1.12",
 ]
 
 [tool.hatch.build.targets.wheel]

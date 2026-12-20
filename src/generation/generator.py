@@ -14,6 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.config import AppConfig, GeneratorConfig, QLoRAConfig
 from src.generation.citation_verifier import (
     CitationVerificationResult,
+    has_money_context,
+    is_money_query,
     verify_citations,
 )
 from src.generation.prompting import PromptBundle, build_verifiable_rag_prompt
@@ -27,30 +29,6 @@ from src.ingestion.text_utils import (
 from src.retrieval.hybrid import RetrievedParent
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-_MONEY_QUERY_HINTS = (
-    "lệ phí",
-    "chi phí",
-    "mức phí",
-    "bao nhiêu tiền",
-    "giá tiền",
-    "số tiền",
-    "đồng",
-    "vnđ",
-    "vnd",
-)
-_MONEY_CONTEXT_HINTS = (
-    "lệ phí",
-    "chi phí",
-    "mức phí",
-    "miễn phí",
-    "tiền",
-    "đồng",
-    "vnđ",
-    "vnd",
-    "triệu",
-    "nghìn",
-    "ngàn",
-)
 _VI_STOPWORDS = frozenset(
     {
         "là",
@@ -368,13 +346,12 @@ class GroundedExtractiveSynthesisBackend:
         if not q_tokens:
             return normalize_nfc(generator_cfg.abstention_message)
 
-        q_lower = normalize_nfc(prompt.question).lower()
-        asks_money = any(hint in q_lower for hint in _MONEY_QUERY_HINTS)
+        asks_money = is_money_query(prompt.question)
 
         scored_units: list[tuple[float, int, str, set[str]]] = []
         for ctx in prompt.contexts:
             for unit in self._extract_candidate_units(ctx.text):
-                if asks_money and not any(hint in unit.lower() for hint in _MONEY_CONTEXT_HINTS):
+                if asks_money and not has_money_context(unit):
                     continue
                 u_tokens = set(self._content_tokens(unit))
                 if not u_tokens:

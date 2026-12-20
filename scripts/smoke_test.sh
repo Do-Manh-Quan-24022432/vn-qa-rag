@@ -29,7 +29,16 @@ done
 
 if [[ "$MODE" == "testclient" ]]; then
   echo "[Smoke Test] Chạy kiểm thử end-to-end bằng FastAPI TestClient..."
-  uv run python - <<'PY'
+  if [[ -n "${SMOKE_PYTHON:-}" ]]; then
+    PY_CMD=("$SMOKE_PYTHON")
+  elif command -v python3 >/dev/null 2>&1 && python3 -c "import fastapi, httpx" >/dev/null 2>&1; then
+    PY_CMD=(python3)
+  elif command -v python >/dev/null 2>&1 && python -c "import fastapi, httpx" >/dev/null 2>&1; then
+    PY_CMD=(python)
+  else
+    PY_CMD=(uv run --extra dev --extra app python)
+  fi
+  "${PY_CMD[@]}" - <<'PY'
 import json
 import re
 import tempfile
@@ -131,9 +140,18 @@ print("[Smoke Test] PASS 100% (TestClient mode).")
 PY
 elif [[ "$MODE" == "curl" ]]; then
   echo "[Smoke Test] Chạy kiểm thử end-to-end bằng curl tới ${BASE_URL}..."
+  if [[ -n "${SMOKE_PYTHON:-}" ]]; then
+    CURL_PY=("$SMOKE_PYTHON")
+  elif command -v python3 >/dev/null 2>&1; then
+    CURL_PY=(python3)
+  elif command -v python >/dev/null 2>&1; then
+    CURL_PY=(python)
+  else
+    CURL_PY=(uv run python)
+  fi
 
   echo "  -> GET /health"
-  curl -fsS "${BASE_URL}/health" | python3 -m json.tool > /dev/null
+  curl -fsS "${BASE_URL}/health" | "${CURL_PY[@]}" -m json.tool > /dev/null
 
   echo "  -> POST /api/v1/ingest"
   curl -fsS -X POST "${BASE_URL}/api/v1/ingest" \
@@ -145,7 +163,7 @@ elif [[ "$MODE" == "curl" ]]; then
     -H "Content-Type: application/json" \
     -d '{"question":"Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần là bao nhiêu ngày làm việc?","mode":"auto_router"}')"
 
-  TRACE_ID="$(printf '%s' "$SSE_OUT" | python3 -c '
+  TRACE_ID="$(printf '%s' "$SSE_OUT" | "${CURL_PY[@]}" -c '
 import json, re, sys
 raw = sys.stdin.read()
 events = []

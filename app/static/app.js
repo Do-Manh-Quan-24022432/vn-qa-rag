@@ -515,6 +515,7 @@ qaForm.addEventListener("submit", async (e) => {
 
 document.querySelectorAll(".quick-prompts .chip").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (submitBtn.disabled) return;
     const q = btn.dataset.question;
     if (q) askStreaming(q);
   });
@@ -549,7 +550,7 @@ uploadFileInput.addEventListener("change", async () => {
     const formData = new FormData();
     formData.append("file", file);
     const res = await fetch("/api/v1/ingest", { method: "POST", body: formData });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(data.detail || `HTTP ${res.status}`);
     }

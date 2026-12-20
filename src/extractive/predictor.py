@@ -54,8 +54,9 @@ class ExtractivePrediction(BaseModel):
 
 
 def _top_k_indices(values: Sequence[float], k: int) -> list[int]:
-    indexed = sorted(range(len(values)), key=lambda idx: float(values[idx]), reverse=True)
-    return indexed[:k]
+    finite_indices = [idx for idx, val in enumerate(values) if math.isfinite(float(val))]
+    finite_indices.sort(key=lambda idx: float(values[idx]), reverse=True)
+    return finite_indices[:k]
 
 
 def _compute_confidence(
@@ -155,7 +156,7 @@ def postprocess_extractive_predictions(
             end_logits = logits.end_logits
 
             window_null = float(start_logits[feat.cls_index]) + float(end_logits[feat.cls_index])
-            if window_null < min_null_score:
+            if math.isfinite(window_null) and window_null < min_null_score:
                 min_null_score = window_null
 
             start_indices = _top_k_indices(start_logits, model_cfg.n_best_size)
@@ -184,6 +185,8 @@ def postprocess_extractive_predictions(
                         continue
 
                     span_score = float(start_logits[s_idx]) + float(end_logits[e_idx])
+                    if not math.isfinite(span_score):
+                        continue
                     key = (orig_start, orig_end)
                     prev = best_by_span.get(key)
                     if prev is None or span_score > prev.score:
