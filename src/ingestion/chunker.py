@@ -135,12 +135,27 @@ def _group_blocks_into_parents(
         same_section = _section_group_key(current_blocks[-1]) == _section_group_key(block)
         projected_len = block.char_end - current_blocks[0].char_start
 
-        # Giữ tiêu đề gắn liền với nội dung tiếp theo nếu cùng section
+        # Giữ tiêu đề và chú thích bảng gắn liền với khối nội dung/bảng tiếp theo nếu cùng section
         only_headings = all(b.block_type == "heading" for b in current_blocks)
-        if same_section and (projected_len <= max_size or only_headings):
+        prev_is_caption = (
+            block.block_type == "table"
+            and block.metadata.table_caption is not None
+            and current_blocks[-1].block_type == "paragraph"
+            and current_blocks[-1].metadata.table_caption == block.metadata.table_caption
+        )
+        if same_section and (
+            projected_len <= max_size
+            or only_headings
+            or (len(current_blocks) == 1 and prev_is_caption)
+        ):
             current_blocks.append(block)
         else:
+            carried_caption: ParsedBlock | None = None
+            if prev_is_caption and len(current_blocks) > 1:
+                carried_caption = current_blocks.pop()
             _flush()
+            if carried_caption is not None:
+                current_blocks.append(carried_caption)
             current_blocks.append(block)
 
     _flush()

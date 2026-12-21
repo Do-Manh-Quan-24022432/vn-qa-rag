@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import itertools
+import threading
 import uuid
 import zlib
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -153,12 +155,16 @@ class SentenceTransformerEmbedder:
 
 
 class InMemoryVectorStore:
-    """Kho vector thuần NumPy (Cosine / Dot / Euclid) dùng cho kiểm thử offline siêu nhanh."""
+    """Kho vector thuần NumPy (Cosine / Dot / Euclid) an toàn luồng cho kiểm thử offline."""
 
     def __init__(self, *, distance: DistanceMetric = "Cosine") -> None:
         self.distance = distance
+        self._lock = threading.RLock()
         self._chunks: dict[str, ChildChunk] = {}
         self._vectors: dict[str, np.ndarray] = {}
+
+    def close(self) -> None:
+        return None
 
     def upsert(
         self,
@@ -167,23 +173,37 @@ class InMemoryVectorStore:
     ) -> int:
         if len(chunks) != len(vectors):
             raise ValueError("Số lượng chunks và vectors phải bằng nhau khi upsert.")
-        for chunk, vec in zip(chunks, vectors, strict=True):
-            self._chunks[chunk.chunk_id] = chunk
-            self._vectors[chunk.chunk_id] = np.asarray(vec, dtype=np.float32)
-        return len(chunks)
+        prepared = [
+            (chunk, np.asarray(vec, dtype=np.float32))
+            for chunk, vec in zip(chunks, vectors, strict=True)
+        ]
+        with self._lock:
+            for chunk, arr in prepared:
+                self._chunks[chunk.chunk_id] = chunk
+                self._vectors[chunk.chunk_id] = arr
+        return len(prepared)
 
     def count(self) -> int:
-        return len(self._chunks)
+        with self._lock:
+            return len(self._chunks)
 
     def search(self, query_vector: Sequence[float], *, top_k: int) -> list[RetrievedCandidate]:
-        if not self._chunks or top_k <= 0:
+        if top_k <= 0:
             return []
+        with self._lock:
+            if not self._chunks:
+                return []
+            snapshot = [
+                (self._chunks[cid], vec)
+                for cid, vec in self._vectors.items()
+                if cid in self._chunks
+            ]
 
         q = np.asarray(query_vector, dtype=np.float32)
         q_norm = float(np.linalg.norm(q))
         scored: list[tuple[float, ChildChunk]] = []
 
-        for chunk_id, vec in self._vectors.items():
+        for chunk, vec in snapshot:
             if self.distance == "Cosine":
                 v_norm = float(np.linalg.norm(vec))
                 denom = q_norm * v_norm
@@ -193,7 +213,7 @@ class InMemoryVectorStore:
             else:
                 # Euclid: khoảng cách càng nhỏ điểm tương đồng càng cao
                 score = -float(np.linalg.norm(q - vec))
-            scored.append((score, self._chunks[chunk_id]))
+            scored.append((score, chunk))
 
         scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
         return [
@@ -232,8 +252,19 @@ class QdrantVectorStore:
         self._project_root = project_root
         self._in_memory = in_memory
         self._client: Any | None = client
+        self._owns_client: bool = client is None
         self._models: Any | None = None
         self._collection_ready = False
+
+    def close(self, *, force: bool = False) -> None:
+        """Đóng QdrantClient nội bộ để giải phóng file lock (không đóng client tiêm ngoài)."""
+        if self._client is not None and (self._owns_client or force):
+            close_fn = getattr(self._client, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
+            self._client = None
+            self._collection_ready = False
 
     def _ensure_client(self) -> tuple[Any, Any]:
         if self._client is None or self._models is None:

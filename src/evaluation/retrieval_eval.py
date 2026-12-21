@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import re
+import tempfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -10,7 +12,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.config import AppConfig
+from src.config import AppConfig, load_config
 from src.evaluation.logger import (
     EvalLogRecord,
     LatencyBreakdown,
@@ -266,3 +268,89 @@ def run_combo1_retrieval_benchmark(
         jsonl_log_path=str(jsonl_path.resolve()),
         markdown_report_path=md_path_str,
     )
+
+
+TINY_REGULATION_BENCHMARK_CASES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    (
+        "tiny_ret_01",
+        "Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần là bao nhiêu ngày làm việc?",
+        ("Chương II > Điều 3",),
+    ),
+    (
+        "tiny_ret_02",
+        "Điều kiện và mức hưởng học bổng khuyến khích học tập loại Xuất sắc là gì?",
+        ("Chương III > Điều 5",),
+    ),
+    (
+        "tiny_ret_03",
+        "Sinh viên có hoàn cảnh khó khăn được xin gia hạn đóng học phí tối đa bao nhiêu ngày?",
+        ("Chương III > Điều 6",),
+    ),
+    (
+        "tiny_ret_04",
+        "Thời gian đào tạo tối đa của hệ cử nhân và hệ kỹ sư được quy định như thế nào?",
+        ("Chương I > Điều 2",),
+    ),
+)
+
+
+def run_tiny_retrieval_smoke_benchmark(
+    cfg: AppConfig | None = None,
+    *,
+    output_dir: Path | None = None,
+) -> Combo1RetrievalBenchmarkReport:
+    """Chạy benchmark nhanh 4 cấu hình truy hồi trên `data/tiny/quy_che_dao_tao_mau.md`."""
+    from src.ingestion.docling_parser import DoclingDocumentParser
+    from src.ingestion.parent_child_chunker import ParentChildChunker, SQLiteParentDocstore
+
+    active_cfg = cfg or load_config()
+    reg_path = active_cfg.resolve_path(active_cfg.base.paths.tiny_regulation_path)
+    cases = [
+        Combo1RetrievalBenchmarkCase(query_id=qid, question=q, relevant_targets=list(targets))
+        for qid, q, targets in TINY_REGULATION_BENCHMARK_CASES
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="vn_qa_tiny_ret_") as tmp_dir:
+        docstore = SQLiteParentDocstore(Path(tmp_dir) / "docstore.db")
+        try:
+            parsed = DoclingDocumentParser(active_cfg.rag.docling).parse_file(reg_path)
+            chunked = ParentChildChunker(active_cfg.rag.chunking, docstore=docstore).chunk(parsed)
+            retriever = Combo1HybridRetriever(active_cfg, docstore=docstore)
+            retriever.index_chunked_documents([chunked])
+            return run_combo1_retrieval_benchmark(
+                retriever,
+                cases,
+                active_cfg,
+                output_dir=output_dir,
+            )
+        finally:
+            docstore.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "CLI đánh giá truy hồi 4 cấu hình Combo 1 (bm25, dense, hybrid_rrf, hybrid_rerank)."
+        )
+    )
+    parser.add_argument("--config-dir", type=Path, default=None)
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument(
+        "--tiny-smoke",
+        action="store_true",
+        help="Chạy benchmark nhanh 4 cấu hình trên data/tiny/quy_che_dao_tao_mau.md.",
+    )
+    args = parser.parse_args(argv)
+    if not args.tiny_smoke:
+        parser.error(
+            "Hiện CLI trực tiếp hỗ trợ --tiny-smoke (với VLSP 2025 dùng build_vlsp_index)."
+        )
+    cfg = load_config(args.config_dir)
+    report = run_tiny_retrieval_smoke_benchmark(cfg, output_dir=args.output_dir)
+    print(f"=== BẢNG BENCHMARK TRUY HỒI 4 CẤU HÌNH ({report.run_id}) ===")
+    print(report.markdown_table)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

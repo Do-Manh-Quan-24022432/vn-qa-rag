@@ -30,10 +30,12 @@ from src.evaluation.metrics import (
 from src.extractive.dataset import (
     ExtractiveExample,
     SubwordTokenizerProtocol,
+    WhitespaceSubwordTokenizer,
     build_extractive_features,
     load_viquad2_examples,
 )
 from src.extractive.model import (
+    NumpyLinearSpanModel,
     TrainableExtractiveModelProtocol,
     load_hf_extractive_model_and_tokenizer,
     set_global_seed,
@@ -307,17 +309,46 @@ def run_overfit_one_batch_with_model(
     )
 
 
+def run_numpy_overfit_one_batch(
+    cfg: AppConfig,
+    *,
+    dataset_path: Path | None = None,
+    learning_rate: float = 1.2,
+) -> OverfitOneBatchReport:
+    """Chạy Overfit-1-Batch offline bằng `NumpyLinearSpanModel` khi máy cục bộ chưa cài `[ml]`."""
+    set_global_seed(cfg.base.project.seed)
+    data_file = dataset_path or cfg.resolve_path(cfg.base.paths.tiny_viquad_path)
+    examples = load_viquad2_examples(data_file)
+    model = NumpyLinearSpanModel(feature_buckets=1024, seed=cfg.base.project.seed)
+    tokenizer = WhitespaceSubwordTokenizer()
+    log_dir = cfg.resolve_path(cfg.base.paths.eval_log_dir)
+    return run_overfit_one_batch_with_model(
+        model,
+        tokenizer,
+        examples,
+        cfg,
+        learning_rate_override=learning_rate,
+        log_dir=log_dir,
+    )
+
+
 def run_hf_overfit_one_batch(
     cfg: AppConfig,
     *,
     dataset_path: Path | None = None,
     device: str | None = None,
+    allow_numpy_fallback: bool = False,
 ) -> OverfitOneBatchReport:
     """Chạy Overfit-1-Batch với trọng số thật (PhoBERT-v2 / XLM-R) — thiết kế cho Google Colab."""
     set_global_seed(cfg.base.project.seed)
     data_file = dataset_path or cfg.resolve_path(cfg.base.paths.tiny_viquad_path)
     examples = load_viquad2_examples(data_file)
-    model, tokenizer = load_hf_extractive_model_and_tokenizer(cfg, device=device)
+    try:
+        model, tokenizer = load_hf_extractive_model_and_tokenizer(cfg, device=device)
+    except RuntimeError:
+        if not allow_numpy_fallback:
+            raise
+        return run_numpy_overfit_one_batch(cfg, dataset_path=data_file)
     log_dir = cfg.resolve_path(cfg.base.paths.eval_log_dir)
     return run_overfit_one_batch_with_model(
         model,
@@ -473,6 +504,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Ép quét lại no_answer_threshold trên tập eval (KHÔNG khuyến nghị cho tập test).",
     )
+    parser.add_argument(
+        "--allow-numpy-fallback",
+        action="store_true",
+        help=(
+            "Tự chuyển sang NumpyLinearSpanModel offline "
+            "khi chạy cục bộ chưa cài torch/transformers."
+        ),
+    )
     parser.add_argument("--device", type=str, default=None, help="Thiết bị (cuda | cpu)")
     return parser
 
@@ -513,7 +552,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = load_config(args.config_dir)
 
     if args.mode == "overfit":
-        report = run_hf_overfit_one_batch(cfg, dataset_path=args.train_path, device=args.device)
+        report = run_hf_overfit_one_batch(
+            cfg,
+            dataset_path=args.train_path,
+            device=args.device,
+            allow_numpy_fallback=args.allow_numpy_fallback,
+        )
         print(json.dumps(report.model_dump(mode="json"), ensure_ascii=False, indent=2))
         return 0 if report.passed else 1
 

@@ -18,7 +18,9 @@ from app.api import create_app
 from app.service import QAService
 from app.ui import create_ui_app
 from src.config import load_config
+from src.evaluation import retrieval_eval
 from src.evaluation.retrieval_eval import target_matches_haystack
+from src.extractive import trainer
 from src.extractive.dataset import (
     AnswerSpan,
     ExtractiveExample,
@@ -38,14 +40,17 @@ from src.generation.llm_client import ChatMessage, OpenAICompatibleAsyncLLMClien
 from src.generation.prompting import PromptBundle
 from src.generation.qlora_train import _build_sft_config_kwargs, _build_sft_trainer_kwargs
 from src.ingestion.build_vlsp_index import build_vlsp_combo1_index
+from src.ingestion.chunker import ChildChunk, chunk_document
 from src.ingestion.hf_datasets import (
     parse_vlsp_legal_corpus_row,
     parse_vlsp_qa_row,
     vlsp_samples_to_retrieval_cases,
 )
 from src.ingestion.parent_child_chunker import Combo1ChildChunk
+from src.ingestion.parser import Document, SectionMetadata
 from src.ingestion.text_norm import create_word_segmenter
 from src.retrieval.bm25_retriever import BM25Retriever
+from src.retrieval.dense import InMemoryVectorStore, QdrantVectorStore
 from src.retrieval.qdrant_store import InMemoryQdrantChildStore, QdrantChildStore
 
 
@@ -748,3 +753,133 @@ def test_pass3_seven_senior_review_fixes(
     app_js = (project_root / "app" / "static" / "app.js").read_text(encoding="utf-8")
     assert "Array.isArray(docs)" in app_js
     assert "submitIngestBtn.disabled = true" in app_js
+
+
+def test_pass4_trainer_fallback_tiny_benchmark_chunker_caption_and_dense_lock(
+    configs_dir: Path,
+    project_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+
+    # 1. CLI trainer --mode overfit --allow-numpy-fallback xuất JSON báo cáo thực tế (exit=0)
+    rc_overfit = trainer.main(
+        [
+            "--config-dir",
+            str(configs_dir),
+            "--mode",
+            "overfit",
+            "--allow-numpy-fallback",
+        ]
+    )
+    assert rc_overfit == 0
+    overfit_stdout = capsys.readouterr().out
+    overfit_json = json.loads(overfit_stdout)
+    assert overfit_json["passed"] is True
+    assert overfit_json["final_loss"] < overfit_json["initial_loss"]
+    assert overfit_json["eval_result"]["overall"]["exact"] == 1.0
+    assert overfit_json["eval_result"]["overall"]["f1"] == 1.0
+
+    # 2. CLI retrieval_eval --tiny-smoke benchmark đủ 4 cấu hình trên quy chế mẫu
+    tiny_eval_dir = tmp_path / "tiny_retrieval_eval"
+    rc_bench = retrieval_eval.main(
+        [
+            "--config-dir",
+            str(configs_dir),
+            "--tiny-smoke",
+            "--output-dir",
+            str(tiny_eval_dir),
+        ]
+    )
+    assert rc_bench == 0
+    bench_stdout = capsys.readouterr().out
+    for mode_name in ("`bm25`", "`dense`", "`hybrid_rrf`", "`hybrid_rerank`"):
+        assert mode_name in bench_stdout
+    assert list(tiny_eval_dir.glob("retrieval_combo1_*.md"))
+    assert list(tiny_eval_dir.glob("retrieval_combo1_*.jsonl"))
+
+    # 3. chunker.py giữ chú thích **Bảng 1: ...** đi cùng bảng khi flush ParentChunk
+    tight_ing_cfg = cfg.retrieval.ingestion.model_copy(
+        update={
+            "parent_chunk_size": 150,
+            "parent_chunk_overlap": 20,
+            "child_chunk_size": 100,
+            "child_chunk_overlap": 15,
+        }
+    )
+    doc_with_caption = Document(
+        doc_id="caption_carry_doc",
+        title="Quy định học bổng",
+        content=(
+            "### Điều 5. Học bổng khuyến khích học tập\n"
+            "Khoản 1. Sinh viên có kết quả học tập và rèn luyện từ loại Khá trở lên "
+            "được xét cấp học bổng theo định mức ngân sách hằng kỳ của nhà trường.\n\n"
+            "**Bảng 1: Định mức học bổng theo xếp loại**\n\n"
+            "| Xếp loại | GPA tối thiểu | Mức học bổng |\n"
+            "| --- | --- | --- |\n"
+            "| Xuất sắc | 3.60 | 120% học phí |\n"
+            "| Giỏi | 3.20 | 100% học phí |\n"
+        ),
+    )
+    chunked_cap = chunk_document(doc_with_caption, tight_ing_cfg)
+    assert len(chunked_cap.parents) >= 2
+    table_parents = [p for p in chunked_cap.parents if p.metadata.is_table]
+    prose_parents = [p for p in chunked_cap.parents if not p.metadata.is_table]
+    assert len(table_parents) == 1
+    assert "Bảng 1: Định mức học bổng theo xếp loại" in table_parents[0].text
+    assert all("Bảng 1:" not in p.text for p in prose_parents)
+
+    # 4. InMemoryVectorStore an toàn luồng đọc/ghi đồng thời & QdrantVectorStore.close() chuẩn owner
+    vstore = InMemoryVectorStore(distance="Cosine")
+
+    def _writer_vec(worker_id: int) -> int:
+        batch = [
+            ChildChunk(
+                chunk_id=f"d:p0:c_{worker_id}_{idx}",
+                parent_id="d:p0",
+                doc_id="d",
+                text=f"Nội dung điều khoản {worker_id} {idx}",
+                char_start=0,
+                char_end=10,
+                metadata=SectionMetadata(doc_id="d"),
+            )
+            for idx in range(25)
+        ]
+        vecs = [[1.0, float(idx + 1), 0.5, 0.25] for idx in range(25)]
+        return vstore.upsert(batch, vecs)
+
+    def _reader_vec(_: int) -> int:
+        total = 0
+        for _step in range(30):
+            total += len(vstore.search([1.0, 1.0, 0.5, 0.25], top_k=5))
+        return total
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_writer_vec, w) for w in range(2)] + [
+            pool.submit(_reader_vec, r) for r in range(2)
+        ]
+        for fut in futs:
+            fut.result()
+    assert vstore.count() == 50
+
+    closed_counts = {"ext": 0, "owned": 0}
+
+    class _ExtQClient:
+        def close(self) -> None:
+            closed_counts["ext"] += 1
+
+    class _OwnedQClient:
+        def close(self) -> None:
+            closed_counts["owned"] += 1
+
+    qv_ext = QdrantVectorStore(cfg.retrieval.qdrant, embedding_dim=4, client=_ExtQClient())
+    qv_ext.close()
+    assert closed_counts["ext"] == 0
+    qv_ext.close(force=True)
+    assert closed_counts["ext"] == 1
+
+    qv_owned = QdrantVectorStore(cfg.retrieval.qdrant, embedding_dim=4)
+    qv_owned._client = _OwnedQClient()
+    qv_owned.close()
+    assert closed_counts["owned"] == 1
