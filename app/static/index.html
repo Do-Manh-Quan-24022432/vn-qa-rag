@@ -17,14 +17,17 @@
     </div>
     <div class="topbar-meta">
       <span id="health-pill" class="status-pill">Đang kết nối...</span>
+      <button id="open-datasets-btn" class="btn-accent btn-compact" type="button">
+        📚 Nạp Data có sẵn
+      </button>
       <input
         id="upload-file-input"
         type="file"
-        accept=".pdf,.docx,.md,.txt"
+        accept=".pdf,.docx,.md,.txt,.json,.jsonl"
         hidden
       />
       <button id="upload-file-btn" class="btn-primary btn-compact" type="button">
-        ↑ Upload PDF / DOCX / MD
+        ↑ Upload PDF / DOCX / MD / JSONL
       </button>
       <button id="open-ingest-btn" class="btn-secondary" type="button">+ Dán Markdown</button>
     </div>
@@ -33,7 +36,7 @@
   <div id="toast-banner" class="toast-banner" hidden role="status" aria-live="polite"></div>
 
   <main class="workspace">
-    <!-- Cột trái: Chat Streaming + Chọn chế độ + Badge tuyến + Thumbs Up/Down -->
+    <!-- Cột trái: Chat Streaming + Chọn chế độ + Câu hỏi gợi ý động + Thumbs Up/Down -->
     <section class="panel chat-panel">
       <div class="panel-header">
         <h2>Hỏi đáp &amp; Kiểm chứng</h2>
@@ -47,25 +50,32 @@
         </div>
       </div>
 
-      <div class="quick-prompts">
-        <button class="chip chip-ext" data-question="Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần là bao nhiêu ngày làm việc?">
-          ⚡ Tra cứu đơn (Extractive)
-        </button>
-        <button class="chip chip-rag" data-question="So sánh điều kiện và mức hưởng giữa học bổng loại Xuất sắc và loại Giỏi?">
-          🤖 So sánh bảng biểu (RAG + LLM)
-        </button>
-        <button class="chip chip-abs" data-question="Thủ đô của nước Pháp là thành phố nào?">
-          🛡️ Ngoài tài liệu (Abstained)
-        </button>
+      <div class="prompts-section">
+        <div class="prompts-header">
+          <span id="prompts-title" class="prompts-title">Câu hỏi gợi ý theo dữ liệu đang nạp</span>
+          <button id="shuffle-prompts-btn" class="btn-link" type="button">↻ Đổi câu hỏi</button>
+        </div>
+        <div id="quick-prompts" class="quick-prompts">
+          <button class="chip chip-ext" data-question="Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần là bao nhiêu ngày làm việc?">
+            ⚡ Tra cứu đơn (Extractive)
+          </button>
+          <button class="chip chip-rag" data-question="So sánh điều kiện và mức hưởng giữa học bổng loại Xuất sắc và loại Giỏi?">
+            🤖 So sánh bảng biểu (RAG + LLM)
+          </button>
+          <button class="chip chip-abs" data-question="Thủ đô của nước Pháp là thành phố nào?">
+            🛡️ Ngoài tài liệu (Abstained)
+          </button>
+        </div>
       </div>
 
       <div id="messages" class="messages">
         <div class="empty-state">
           <p>
-            Đặt câu hỏi tiếng Việt hoặc chọn ví dụ phía trên để theo dõi SSE 5 event
-            (<code>status</code> → <code>sources</code> → <code>token</code> →
-            <code>citations</code> → <code>done</code>) và nhấn thẻ <code>[1]</code> <code>[2]</code>
-            để tô sáng vàng đúng đoạn <code>(start_char, end_char)</code> bên phải.
+            Chọn bộ dữ liệu trong <strong>📚 Nạp Data có sẵn</strong> (hoặc tải tệp
+            <code>.md</code>/<code>.txt</code>/<code>.json</code>/<code>.jsonl</code>/<code>.pdf</code>),
+            sau đó bấm vào câu hỏi gợi ý phía trên hoặc nhập câu hỏi bất kỳ để xem
+            SSE 5 event và nhấn thẻ <code>[1]</code> <code>[2]</code> để tô sáng vàng đúng đoạn
+            <code>(start_char, end_char)</code> bên phải.
           </p>
         </div>
       </div>
@@ -74,7 +84,7 @@
         <input
           id="question-input"
           type="text"
-          placeholder="Đặt câu hỏi về quy chế đào tạo, thang điểm, học bổng, học phí..."
+          placeholder="Đặt câu hỏi tiếng Việt về các tài liệu đang nạp..."
           autocomplete="off"
           required
         />
@@ -82,11 +92,11 @@
       </form>
     </section>
 
-    <!-- Cột phải: Tài liệu nguồn & Tô sáng vàng chính xác (start_char, end_char) -->
+    <!-- Cột phải: Kho Tài liệu đã nạp + Xem nguồn & Tô sáng vàng chính xác -->
     <section class="panel doc-panel">
       <div class="panel-header">
         <div class="doc-header-left">
-          <h2>Tài liệu nguồn</h2>
+          <h2>Kho dữ liệu (<span id="doc-count-badge">0</span>)</h2>
           <select id="doc-select" aria-label="Chọn tài liệu"></select>
         </div>
         <div class="viewer-toggle" role="group" aria-label="Chế độ xem nguồn">
@@ -94,6 +104,18 @@
           <button id="view-parent-btn" class="toggle-btn" type="button">Parent Chunk</button>
         </div>
       </div>
+
+      <div class="doc-browser">
+        <input
+          id="doc-filter-input"
+          type="search"
+          class="doc-filter-input"
+          placeholder="Lọc nhanh tài liệu đã nạp theo tên hoặc mã..."
+          aria-label="Lọc tài liệu"
+        />
+        <div id="doc-list" class="doc-list" aria-label="Danh sách tài liệu đã lập chỉ mục"></div>
+      </div>
+
       <div id="highlight-info" class="highlight-bar">Chưa có trích dẫn đang chọn</div>
 
       <div id="doc-viewer" class="doc-viewer" aria-live="polite">
@@ -101,6 +123,24 @@
       </div>
     </section>
   </main>
+
+  <!-- Modal nạp 1 chạm bộ dữ liệu có sẵn trong data/raw/ và data/tiny/ -->
+  <dialog id="datasets-modal" class="modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📚 Thư viện Dữ liệu Cục bộ (Nạp 1 chạm kèm câu hỏi mẫu)</h3>
+        <button id="close-datasets-btn" class="btn-icon" type="button" aria-label="Đóng">&times;</button>
+      </div>
+      <label class="checkbox-row">
+        <input id="replace-existing-checkbox" type="checkbox" checked />
+        <span>Thay thế dữ liệu đang nạp (giúp kho sạch, truy hồi chính xác vào bộ mới chọn)</span>
+      </label>
+      <div id="datasets-list" class="datasets-list">Đang kiểm tra bộ dữ liệu trên máy...</div>
+      <div class="modal-actions">
+        <button id="cancel-datasets-btn" class="btn-secondary" type="button">Đóng</button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- Modal dán nhanh văn bản Markdown -->
   <dialog id="ingest-modal" class="modal">

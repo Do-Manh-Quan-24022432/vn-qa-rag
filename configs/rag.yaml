@@ -12,6 +12,8 @@ docling:
     - ".docx"
     - ".md"
     - ".txt"
+    - ".json"
+    - ".jsonl"
 
 chunking:
   preserve_markdown_tables: true

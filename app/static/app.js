@@ -2,16 +2,22 @@
 
 const state = {
   docs: {},
+  docSummaries: [],
   parentsById: {},
   activeDocId: null,
   activeCitations: [],
   selectedCitation: null,
   viewerMode: "full", // "full" | "parent"
+  suggestedQuestions: [],
+  promptPageOffset: 0,
 };
 
 const healthPill = document.getElementById("health-pill");
 const toastBanner = document.getElementById("toast-banner");
 const docSelect = document.getElementById("doc-select");
+const docCountBadge = document.getElementById("doc-count-badge");
+const docFilterInput = document.getElementById("doc-filter-input");
+const docListEl = document.getElementById("doc-list");
 const docViewer = document.getElementById("doc-viewer");
 const highlightInfo = document.getElementById("highlight-info");
 const messagesEl = document.getElementById("messages");
@@ -20,11 +26,22 @@ const questionInput = document.getElementById("question-input");
 const modeSelect = document.getElementById("mode-select");
 const submitBtn = document.getElementById("submit-btn");
 
+const promptsTitleEl = document.getElementById("prompts-title");
+const quickPromptsEl = document.getElementById("quick-prompts");
+const shufflePromptsBtn = document.getElementById("shuffle-prompts-btn");
+
 const viewFullBtn = document.getElementById("view-full-btn");
 const viewParentBtn = document.getElementById("view-parent-btn");
 
 const uploadFileInput = document.getElementById("upload-file-input");
 const uploadFileBtn = document.getElementById("upload-file-btn");
+
+const openDatasetsBtn = document.getElementById("open-datasets-btn");
+const datasetsModal = document.getElementById("datasets-modal");
+const closeDatasetsBtn = document.getElementById("close-datasets-btn");
+const cancelDatasetsBtn = document.getElementById("cancel-datasets-btn");
+const datasetsListEl = document.getElementById("datasets-list");
+const replaceExistingCheckbox = document.getElementById("replace-existing-checkbox");
 
 const ingestModal = document.getElementById("ingest-modal");
 const openIngestBtn = document.getElementById("open-ingest-btn");
@@ -39,7 +56,13 @@ function showToast(message, isError = false) {
   window.clearTimeout(showToast._timer);
   showToast._timer = window.setTimeout(() => {
     toastBanner.hidden = true;
-  }, 5000);
+  }, 6000);
+}
+
+function setViewerMode(mode) {
+  state.viewerMode = mode === "parent" ? "parent" : "full";
+  viewFullBtn.classList.toggle("active", state.viewerMode === "full");
+  viewParentBtn.classList.toggle("active", state.viewerMode === "parent");
 }
 
 function formatRouteBadge(route, totalMs = null) {
@@ -74,7 +97,163 @@ async function fetchHealth() {
   }
 }
 
-async function fetchDocuments(selectDocId = null) {
+function renderSuggestedQuestions() {
+  if (!quickPromptsEl) return;
+  const list = state.suggestedQuestions || [];
+  quickPromptsEl.innerHTML = "";
+  if (!list.length) {
+    if (promptsTitleEl) {
+      promptsTitleEl.textContent = "Chưa có câu hỏi gợi ý — hãy nạp tài liệu hoặc nhập câu hỏi bên dưới";
+    }
+    return;
+  }
+
+  const pageSize = 4;
+  const start = state.promptPageOffset % list.length;
+  const visible = [];
+  for (let i = 0; i < Math.min(pageSize, list.length); i++) {
+    visible.push(list[(start + i) % list.length]);
+  }
+
+  if (promptsTitleEl) {
+    promptsTitleEl.textContent = `Câu hỏi gợi ý (${list.length} câu sẵn có theo dữ liệu đang nạp)`;
+  }
+
+  for (const item of visible) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const catClass =
+      item.category === "factoid"
+        ? "chip-ext"
+        : item.category === "multi-hop"
+          ? "chip-rag"
+          : item.category === "unanswerable"
+            ? "chip-abs"
+            : "";
+    btn.className = `chip ${catClass}`.trim();
+    btn.dataset.question = item.question;
+    btn.title = item.question;
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "chip-tag";
+    labelSpan.textContent = item.label || "💬";
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "chip-text";
+    textSpan.textContent =
+      item.question.length > 74 ? `${item.question.slice(0, 72)}…` : item.question;
+
+    btn.appendChild(labelSpan);
+    btn.appendChild(textSpan);
+    btn.addEventListener("click", () => {
+      if (submitBtn.disabled) return;
+      askStreaming(item.question);
+    });
+    quickPromptsEl.appendChild(btn);
+  }
+}
+
+async function fetchSuggestedQuestions(docId = null) {
+  try {
+    const qs = new URLSearchParams({ limit: "30" });
+    if (docId) qs.set("doc_id", docId);
+    const res = await fetch(`/api/v1/suggested-questions?${qs.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (Array.isArray(data)) {
+      state.suggestedQuestions = data;
+      state.promptPageOffset = 0;
+      renderSuggestedQuestions();
+    }
+  } catch {
+    // Giữ nguyên danh sách hiện tại nếu gặp lỗi mạng tạm thời
+  }
+}
+
+function renderDocumentList() {
+  if (!docListEl) return;
+  const query = (docFilterInput?.value || "").trim().toLowerCase();
+  const filtered = state.docSummaries.filter((d) => {
+    if (!query) return true;
+    return (
+      (d.title || "").toLowerCase().includes(query) ||
+      (d.doc_id || "").toLowerCase().includes(query)
+    );
+  });
+
+  if (docCountBadge) {
+    docCountBadge.textContent = String(state.docSummaries.length);
+  }
+
+  docListEl.innerHTML = "";
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "doc-list-empty";
+    empty.textContent = state.docSummaries.length
+      ? "Không có tài liệu nào khớp bộ lọc."
+      : "Chưa có tài liệu nào — nhấn 📚 Nạp Data có sẵn hoặc Upload để thêm.";
+    docListEl.appendChild(empty);
+    return;
+  }
+
+  for (const d of filtered) {
+    const pill = document.createElement("div");
+    pill.className = d.doc_id === state.activeDocId ? "doc-item active" : "doc-item";
+
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "doc-item-btn";
+    selectBtn.title = `${d.title} (${d.doc_id}) · ${d.num_parents} parents · ${d.num_children} chunks`;
+    const shortTitle = d.title.length > 36 ? `${d.title.slice(0, 34)}…` : d.title;
+    selectBtn.textContent =
+      `${d.has_tables ? "📊 " : "📄 "}${shortTitle} (${d.num_children}c)`;
+    selectBtn.addEventListener("click", () => {
+      state.selectedCitation = null;
+      setViewerMode("full");
+      loadDocument(d.doc_id, false, true);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "doc-item-del";
+    delBtn.title = `Xóa tài liệu "${d.title}"`;
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      await deleteDocumentById(d.doc_id, d.title);
+    });
+
+    pill.appendChild(selectBtn);
+    pill.appendChild(delBtn);
+    docListEl.appendChild(pill);
+  }
+}
+
+async function deleteDocumentById(docId, title) {
+  try {
+    const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    delete state.docs[docId];
+    if (state.activeDocId === docId) {
+      state.activeDocId = null;
+      state.activeCitations = [];
+      state.selectedCitation = null;
+    }
+    showToast(`Đã xóa tài liệu "${title}".`);
+    await fetchHealth();
+    await fetchDocuments();
+    await fetchSuggestedQuestions();
+  } catch (err) {
+    showToast(`Không xóa được tài liệu: ${err.message}`, true);
+  }
+}
+
+async function fetchDocuments(selectDocId = null, resetViewer = false) {
   try {
     const res = await fetch("/api/documents");
     const docs = await res.json().catch(() => null);
@@ -82,6 +261,7 @@ async function fetchDocuments(selectDocId = null) {
       const detail = docs && typeof docs.detail === "string" ? docs.detail : `HTTP ${res.status}`;
       throw new Error(detail);
     }
+    state.docSummaries = docs;
     docSelect.innerHTML = "";
     for (const d of docs) {
       const opt = document.createElement("option");
@@ -89,12 +269,29 @@ async function fetchDocuments(selectDocId = null) {
       opt.textContent = `${d.title} (${d.doc_id})`;
       docSelect.appendChild(opt);
     }
-    const targetId = selectDocId || (docs[0] ? docs[0].doc_id : null);
+
+    const targetId =
+      (selectDocId && docs.some((d) => d.doc_id === selectDocId) ? selectDocId : null) ||
+      (state.activeDocId && docs.some((d) => d.doc_id === state.activeDocId)
+        ? state.activeDocId
+        : null) ||
+      (docs[0] ? docs[0].doc_id : null);
+
+    if (resetViewer) {
+      state.activeCitations = [];
+      state.selectedCitation = null;
+      setViewerMode("full");
+    }
+
     if (targetId) {
       docSelect.value = targetId;
-      await loadDocument(targetId, true);
+      await loadDocument(targetId, true, resetViewer);
     } else {
-      docViewer.textContent = "Chưa có tài liệu nào được lập chỉ mục.";
+      state.activeDocId = null;
+      renderDocumentList();
+      docViewer.textContent =
+        "Chưa có tài liệu nào được lập chỉ mục. Nhấn 📚 Nạp Data có sẵn hoặc Upload để bắt đầu.";
+      highlightInfo.textContent = "Chưa có tài liệu nào";
     }
   } catch (err) {
     docViewer.textContent = `Không tải được danh sách tài liệu: ${err.message}`;
@@ -102,7 +299,7 @@ async function fetchDocuments(selectDocId = null) {
   }
 }
 
-async function loadDocument(docId, forceReload = false) {
+async function loadDocument(docId, forceReload = false, scrollTop = false) {
   if (!state.docs[docId] || forceReload) {
     const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`);
     if (!res.ok) return;
@@ -117,7 +314,11 @@ async function loadDocument(docId, forceReload = false) {
   }
   state.activeDocId = docId;
   docSelect.value = docId;
+  renderDocumentList();
   renderSourceViewer();
+  if (scrollTop) {
+    docViewer.scrollTop = 0;
+  }
 }
 
 async function ensureParentLoaded(parentId) {
@@ -182,7 +383,12 @@ function renderTextWithYellowSpans(rawText, spans) {
 function renderSourceViewer() {
   const selected = state.selectedCitation;
 
-  if (state.viewerMode === "parent" && selected) {
+  // Chỉ hiển thị Parent Chunk nếu trích dẫn đang chọn thuộc đúng tài liệu hiện tại
+  if (
+    state.viewerMode === "parent" &&
+    selected &&
+    (!state.activeDocId || selected.doc_id === state.activeDocId)
+  ) {
     const parent = state.parentsById[selected.parent_id];
     if (parent && parent.raw_text) {
       const spans = state.activeCitations
@@ -243,7 +449,7 @@ function renderSourceViewer() {
       (sp.hierarchyPath ? ` · ${sp.hierarchyPath}` : "");
     mark.scrollIntoView({ behavior: "smooth", block: "center" });
   } else {
-    highlightInfo.textContent = `${doc.title} · ${totalChars} ký tự`;
+    highlightInfo.textContent = `${doc.title} (${doc.doc_id}) · ${totalChars} ký tự`;
   }
 }
 
@@ -521,6 +727,88 @@ async function askStreaming(question) {
   }
 }
 
+async function openDatasetsLibrary() {
+  if (!datasetsModal || !datasetsListEl) return;
+  datasetsListEl.textContent = "Đang kiểm tra các bộ dữ liệu trên máy...";
+  datasetsModal.showModal();
+  try {
+    const res = await fetch("/api/v1/datasets");
+    const items = await res.json();
+    if (!res.ok || !Array.isArray(items)) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    datasetsListEl.innerHTML = "";
+    for (const ds of items) {
+      const card = document.createElement("div");
+      card.className = ds.available ? "dataset-card" : "dataset-card unavailable";
+
+      const info = document.createElement("div");
+      info.className = "dataset-info";
+
+      const title = document.createElement("div");
+      title.className = "dataset-name";
+      title.textContent = ds.name;
+
+      const meta = document.createElement("div");
+      meta.className = "dataset-meta";
+      meta.textContent = `${ds.num_items_hint} · Mặc định nạp ${ds.default_max_docs} mục`;
+
+      const desc = document.createElement("div");
+      desc.className = "dataset-desc";
+      desc.textContent = ds.description;
+
+      info.appendChild(title);
+      info.appendChild(meta);
+      info.appendChild(desc);
+
+      const loadBtn = document.createElement("button");
+      loadBtn.type = "button";
+      loadBtn.className = ds.available ? "btn-primary btn-compact" : "btn-secondary btn-compact";
+      loadBtn.disabled = !ds.available;
+      loadBtn.textContent = ds.available ? "Nạp ngay" : "Chưa tải";
+      loadBtn.addEventListener("click", async () => {
+        loadBtn.disabled = true;
+        loadBtn.textContent = "Đang nạp...";
+        try {
+          const loadRes = await fetch("/api/v1/datasets/load", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              dataset_id: ds.dataset_id,
+              max_docs: ds.default_max_docs,
+              replace_existing: Boolean(replaceExistingCheckbox?.checked),
+            }),
+          });
+          const loaded = await loadRes.json().catch(() => ({}));
+          if (!loadRes.ok) {
+            throw new Error(loaded.detail || `HTTP ${loadRes.status}`);
+          }
+          datasetsModal.close();
+          state.docs = {};
+          state.parentsById = {};
+          await fetchHealth();
+          await fetchDocuments(loaded.first_doc_id, true);
+          await fetchSuggestedQuestions();
+          showToast(
+            `Đã nạp "${ds.name}": ${loaded.documents_loaded} tài liệu · ` +
+              `${loaded.sample_questions_added} câu hỏi mẫu mới đã hiển thị bên trái!`
+          );
+        } catch (err) {
+          showToast(`Lỗi nạp bộ dữ liệu: ${err.message}`, true);
+          loadBtn.disabled = false;
+          loadBtn.textContent = "Nạp ngay";
+        }
+      });
+
+      card.appendChild(info);
+      card.appendChild(loadBtn);
+      datasetsListEl.appendChild(card);
+    }
+  } catch (err) {
+    datasetsListEl.textContent = `Không tải được danh sách bộ dữ liệu: ${err.message}`;
+  }
+}
+
 qaForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const q = questionInput.value.trim();
@@ -529,31 +817,42 @@ qaForm.addEventListener("submit", async (e) => {
   await askStreaming(q);
 });
 
-document.querySelectorAll(".quick-prompts .chip").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    if (submitBtn.disabled) return;
-    const q = btn.dataset.question;
-    if (q) askStreaming(q);
+if (shufflePromptsBtn) {
+  shufflePromptsBtn.addEventListener("click", () => {
+    state.promptPageOffset += 4;
+    renderSuggestedQuestions();
   });
-});
+}
+
+if (docFilterInput) {
+  docFilterInput.addEventListener("input", () => renderDocumentList());
+}
 
 docSelect.addEventListener("change", () => {
-  loadDocument(docSelect.value);
+  state.selectedCitation = null;
+  setViewerMode("full");
+  loadDocument(docSelect.value, false, true);
 });
 
 viewFullBtn.addEventListener("click", () => {
-  state.viewerMode = "full";
-  viewFullBtn.classList.add("active");
-  viewParentBtn.classList.remove("active");
+  setViewerMode("full");
   renderSourceViewer();
 });
 
 viewParentBtn.addEventListener("click", () => {
-  state.viewerMode = "parent";
-  viewParentBtn.classList.add("active");
-  viewFullBtn.classList.remove("active");
+  setViewerMode("parent");
   renderSourceViewer();
 });
+
+if (openDatasetsBtn) {
+  openDatasetsBtn.addEventListener("click", () => openDatasetsLibrary());
+}
+if (closeDatasetsBtn) {
+  closeDatasetsBtn.addEventListener("click", () => datasetsModal.close());
+}
+if (cancelDatasetsBtn) {
+  cancelDatasetsBtn.addEventListener("click", () => datasetsModal.close());
+}
 
 uploadFileBtn.addEventListener("click", () => uploadFileInput.click());
 
@@ -570,17 +869,19 @@ uploadFileInput.addEventListener("change", async () => {
     if (!res.ok) {
       throw new Error(data.detail || `HTTP ${res.status}`);
     }
-    showToast(
-      `Đã nạp "${data.title}" (${data.num_parents} parents, ${data.num_children} child chunks).`
-    );
     await fetchHealth();
-    await fetchDocuments(data.doc_id);
+    await fetchDocuments(data.doc_id, true);
+    await fetchSuggestedQuestions(data.doc_id);
+    showToast(
+      `Đã nạp "${data.title}" (${data.num_parents} parents, ${data.num_children} chunks) ` +
+        `và cập nhật câu hỏi gợi ý bên trái!`
+    );
   } catch (err) {
     showToast(`Không thể nạp tệp "${file.name}": ${err.message}`, true);
   } finally {
     uploadFileInput.value = "";
     uploadFileBtn.disabled = false;
-    uploadFileBtn.textContent = "↑ Upload PDF / DOCX / MD";
+    uploadFileBtn.textContent = "↑ Upload PDF / DOCX / MD / JSONL";
   }
 });
 
@@ -607,9 +908,10 @@ ingestForm.addEventListener("submit", async (e) => {
       const created = await res.json();
       ingestModal.close();
       ingestForm.reset();
-      showToast(`Đã lập chỉ mục tài liệu "${created.title}".`);
       await fetchHealth();
-      await fetchDocuments(created.doc_id);
+      await fetchDocuments(created.doc_id, true);
+      await fetchSuggestedQuestions(created.doc_id);
+      showToast(`Đã lập chỉ mục "${created.title}" và cập nhật câu hỏi gợi ý bên trái!`);
     } else {
       const err = await res.json().catch(() => ({}));
       showToast(`Lỗi lập chỉ mục: ${err.detail || res.status}`, true);
@@ -624,4 +926,5 @@ ingestForm.addEventListener("submit", async (e) => {
 (async function init() {
   await fetchHealth();
   await fetchDocuments();
+  await fetchSuggestedQuestions();
 })();

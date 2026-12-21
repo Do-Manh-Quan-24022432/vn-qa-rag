@@ -161,25 +161,81 @@ body {
   border-radius: 6px;
   padding: 5px 8px;
   font-size: 12px;
+  max-width: 240px;
+  text-overflow: ellipsis;
+}
+
+.prompts-section {
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.35);
+}
+
+.prompts-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 16px 2px;
+  gap: 8px;
+}
+
+.prompts-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.btn-link {
+  background: transparent;
+  border: none;
+  color: var(--rag-fg);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+
+.btn-link:hover {
+  background: rgba(99, 102, 241, 0.16);
 }
 
 .quick-prompts {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
+  gap: 7px;
+  padding: 6px 16px 10px;
 }
 
 .chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
   font-size: 12px;
-  padding: 6px 11px;
-  border-radius: 999px;
+  padding: 6px 10px;
+  border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--panel-alt);
   color: var(--text);
   cursor: pointer;
+  text-align: left;
   transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.chip-tag {
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  color: #e2e8f0;
+}
+
+.chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #cbd5e1;
 }
 
 .chip:hover {
@@ -405,6 +461,21 @@ body {
   border-color: var(--accent);
 }
 
+.btn-accent {
+  background: linear-gradient(135deg, #059669, #0d9488);
+  color: #fff;
+  border: none;
+  padding: 9px 14px;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.btn-accent:hover {
+  filter: brightness(1.08);
+}
+
 .btn-primary {
   background: var(--accent);
   color: #fff;
@@ -478,6 +549,136 @@ body {
   color: #fde68a;
   background: rgba(250, 204, 21, 0.08);
   border-bottom: 1px solid var(--border);
+}
+
+.doc-browser {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.doc-filter-input {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.doc-filter-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.doc-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 92px;
+  overflow-y: auto;
+}
+
+.doc-list-empty {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.doc-item {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-alt);
+  overflow: hidden;
+}
+
+.doc-item.active {
+  border-color: var(--mark-active-bg);
+  background: rgba(250, 204, 21, 0.16);
+}
+
+.doc-item-btn {
+  background: transparent;
+  border: none;
+  color: var(--text);
+  font-size: 11px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.doc-item-del {
+  background: transparent;
+  border: none;
+  border-left: 1px solid rgba(37, 53, 89, 0.8);
+  color: var(--muted);
+  font-size: 13px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+
+.doc-item-del:hover {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.18);
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.datasets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+
+.dataset-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.65);
+}
+
+.dataset-card.unavailable {
+  opacity: 0.55;
+}
+
+.dataset-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dataset-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dataset-meta {
+  font-size: 11px;
+  color: var(--ext-fg);
+}
+
+.dataset-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
 }
 
 .doc-viewer {

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
+import re
 import tempfile
 import threading
 import time
@@ -40,7 +42,15 @@ from src.ingestion.docling_parser import (
     DoclingDocumentParser,
     ParsedDoclingDocument,
 )
-from src.ingestion.hf_datasets import load_parsed_documents_jsonl
+from src.ingestion.hf_datasets import (
+    build_namsyntax_corpus_and_cases,
+    load_legal_rag_benchmark_jsonl,
+    load_parsed_documents_jsonl,
+    parse_namsyntax_rag_row,
+    parse_thangvip_qa_row,
+    parse_vlsp_legal_corpus_row,
+    parse_vlsp_qa_row,
+)
 from src.ingestion.parent_child_chunker import (
     Combo1ChunkedDocument,
     Combo1ParentChunk,
@@ -66,6 +76,75 @@ from src.retrieval.qdrant_store import (
 )
 
 QueryMode = Literal["auto_router", "extractive_only", "rag_only"]
+QuestionCategory = Literal["factoid", "multi-hop", "unanswerable", "general"]
+
+_HEADING_LINE_RE = re.compile(r"^#{1,4}\s+(.+)$", re.MULTILINE)
+_TABLE_CAPTION_LINE_RE = re.compile(r"^\*\*(Bảng\s+\d+[^*]+)\*\*$", re.MULTILINE)
+
+_TINY_DEFAULT_QUESTIONS: tuple[tuple[str, QuestionCategory, str], ...] = (
+    (
+        "Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần là bao nhiêu ngày làm việc?",
+        "factoid",
+        "⚡ Tra cứu đơn",
+    ),
+    (
+        "So sánh điều kiện và mức hưởng giữa học bổng loại Xuất sắc và loại Giỏi?",
+        "multi-hop",
+        "🤖 So sánh bảng biểu",
+    ),
+    (
+        "Thủ đô của nước Pháp là thành phố nào?",
+        "unanswerable",
+        "🛡️ Ngoài tài liệu",
+    ),
+)
+
+
+class SuggestedQuestion(BaseModel):
+    """Câu hỏi gợi ý động đi kèm dữ liệu/tài liệu hiện có trên giao diện Demo."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1)
+    category: QuestionCategory = "general"
+    label: str = "💬 Gợi ý"
+    source_doc_id: str | None = None
+
+    @model_validator(mode="after")
+    def enforce_nfc(self) -> SuggestedQuestion:
+        self.question = normalize_nfc(self.question).strip()
+        self.label = normalize_nfc(self.label).strip()
+        if self.source_doc_id is not None:
+            self.source_doc_id = normalize_nfc(self.source_doc_id).strip()
+        return self
+
+
+class LocalDatasetInfo(BaseModel):
+    """Thông tin một bộ dữ liệu có sẵn trong workspace để nạp 1 chạm ngay từ Web UI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    name: str
+    description: str
+    available: bool
+    num_items_hint: str
+    default_max_docs: int = Field(ge=1)
+
+
+class LoadDatasetResponse(BaseModel):
+    """Kết quả nạp 1 chạm bộ dữ liệu vào hệ thống kèm câu hỏi mẫu tương ứng."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    documents_loaded: int = Field(ge=0)
+    total_parents: int = Field(ge=0)
+    total_children: int = Field(ge=0)
+    sample_questions_added: int = Field(ge=0)
+    first_doc_id: str | None = None
+    documents: list[DocumentSummary] = Field(default_factory=list)
+    suggested_questions: list[SuggestedQuestion] = Field(default_factory=list)
 
 
 class DocumentSummary(BaseModel):
@@ -198,6 +277,7 @@ class QAService:
 
         self._documents: dict[str, ParsedDoclingDocument] = {}
         self._chunked: dict[str, Combo1ChunkedDocument] = {}
+        self._suggested_questions: list[SuggestedQuestion] = []
         self._hydrate_from_docstore()
 
         if load_default_tiny_doc:
@@ -207,6 +287,8 @@ class QAService:
 
         if vlsp_corpus_jsonl is not None and vlsp_corpus_jsonl.is_file():
             self.ingest_vlsp_jsonl(vlsp_corpus_jsonl)
+
+        self._seed_initial_suggested_questions()
 
     def _hydrate_from_docstore(self) -> None:
         """Khôi phục tài liệu & chỉ mục BM25/Dense từ SQLite Docstore sau khi khởi động lại."""
@@ -339,6 +421,10 @@ class QAService:
 
             all_children = [ch for cd in self._chunked.values() for ch in cd.children]
             self.retriever.bm25.fit(all_children)
+            self._register_suggested_questions(
+                self._auto_generate_questions_for_doc(parsed_doc),
+                prepend=True,
+            )
 
             return DocumentSummary(
                 doc_id=parsed_doc.doc_id,
@@ -441,7 +527,588 @@ class QAService:
         with tempfile.TemporaryDirectory(prefix="vn_qa_upload_") as tmp_dir:
             tmp_path = Path(tmp_dir) / clean_name
             tmp_path.write_bytes(raw_bytes)
+            if suffix in {".json", ".jsonl"}:
+                return self._ingest_structured_upload(
+                    tmp_path,
+                    doc_id=resolved_doc_id,
+                    title=title,
+                )
             return self.ingest_file(tmp_path, doc_id=resolved_doc_id, title=title)
+
+    @staticmethod
+    def _category_label(category: QuestionCategory) -> str:
+        if category == "factoid":
+            return "⚡ Factoid (Extractive)"
+        if category == "multi-hop":
+            return "🤖 Multi-hop (RAG)"
+        if category == "unanswerable":
+            return "🛡️ Không có đáp án"
+        return "💬 Hỏi tài liệu"
+
+    def _register_suggested_questions(
+        self,
+        items: Sequence[SuggestedQuestion],
+        *,
+        prepend: bool = True,
+        max_keep: int = 120,
+    ) -> int:
+        if not items:
+            return 0
+        added = 0
+        with self._write_lock:
+            existing = {q.question for q in self._suggested_questions}
+            fresh: list[SuggestedQuestion] = []
+            for item in items:
+                if item.question and item.question not in existing:
+                    existing.add(item.question)
+                    fresh.append(item)
+                    added += 1
+            if prepend:
+                self._suggested_questions = (fresh + self._suggested_questions)[:max_keep]
+            else:
+                self._suggested_questions = (self._suggested_questions + fresh)[:max_keep]
+        return added
+
+    def _auto_generate_questions_for_doc(
+        self,
+        doc: ParsedDoclingDocument,
+    ) -> list[SuggestedQuestion]:
+        tiny_stem = normalize_nfc(
+            self.cfg.resolve_path(self.cfg.base.paths.tiny_regulation_path).stem
+        )
+        if doc.doc_id == tiny_stem:
+            return [
+                SuggestedQuestion(
+                    question=q,
+                    category=cat,
+                    label=lbl,
+                    source_doc_id=doc.doc_id,
+                )
+                for q, cat, lbl in _TINY_DEFAULT_QUESTIONS
+            ]
+
+        suggestions: list[SuggestedQuestion] = []
+        headings = [
+            normalize_nfc(m.group(1)).strip()
+            for m in _HEADING_LINE_RE.finditer(doc.markdown_content)
+        ]
+        dieu_headings = [h for h in headings if h.lower().startswith("điều")]
+        for h in dieu_headings[:2]:
+            suggestions.append(
+                SuggestedQuestion(
+                    question=f"Theo {doc.title}, {h} quy định những nội dung chính nào?",
+                    category="factoid",
+                    label=f"⚡ {doc.doc_id[:22]}",
+                    source_doc_id=doc.doc_id,
+                )
+            )
+        captions = [
+            normalize_nfc(m.group(1)).strip()
+            for m in _TABLE_CAPTION_LINE_RE.finditer(doc.markdown_content)
+        ]
+        if captions:
+            suggestions.append(
+                SuggestedQuestion(
+                    question=f"Tóm tắt và so sánh các mức trong {captions[0]} của {doc.title}?",
+                    category="multi-hop",
+                    label="🤖 Bảng biểu",
+                    source_doc_id=doc.doc_id,
+                )
+            )
+        if not suggestions:
+            suggestions.append(
+                SuggestedQuestion(
+                    question=f"Nội dung chính của tài liệu {doc.title} quy định về vấn đề gì?",
+                    category="general",
+                    label=f"💬 {doc.doc_id[:22]}",
+                    source_doc_id=doc.doc_id,
+                )
+            )
+        return suggestions
+
+    def _seed_initial_suggested_questions(self) -> None:
+        tiny_stem = normalize_nfc(
+            self.cfg.resolve_path(self.cfg.base.paths.tiny_regulation_path).stem
+        )
+        with self._write_lock:
+            doc_ids = list(self._documents.keys())
+        if not doc_ids:
+            return
+        # Nếu đang nạp kho luật thangvip (như Bước 7B), nạp kèm câu hỏi thật từ val.jsonl
+        if any(did.startswith("law_") for did in doc_ids):
+            val_qa_path = (
+                self.cfg.resolve_path(self.cfg.base.paths.data_raw_dir)
+                / "thangvip_legal_qa"
+                / "val.jsonl"
+            )
+            if val_qa_path.is_file():
+                matched = self._load_matching_legal_qa_questions(val_qa_path, doc_ids, limit=24)
+                if matched:
+                    self._register_suggested_questions(matched, prepend=True)
+        for did in doc_ids[:4]:
+            if did == tiny_stem and any(d.startswith("law_") for d in doc_ids):
+                continue
+            doc = self._documents.get(did)
+            if doc is not None:
+                self._register_suggested_questions(
+                    self._auto_generate_questions_for_doc(doc),
+                    prepend=(did != tiny_stem),
+                )
+
+    def _load_matching_legal_qa_questions(
+        self,
+        qa_jsonl_path: Path,
+        doc_ids: Sequence[str],
+        *,
+        limit: int = 24,
+    ) -> list[SuggestedQuestion]:
+        doc_haystack = " ".join(doc_ids).lower()
+        found: list[SuggestedQuestion] = []
+        try:
+            with qa_jsonl_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    row = json.loads(stripped)
+                    q_text = normalize_nfc(str(row.get("question") or "")).strip()
+                    if not q_text:
+                        continue
+                    refs = row.get("cited_law_refs") or []
+                    matched_doc: str | None = None
+                    for ref in refs:
+                        folded = normalize_nfc(str(ref)).lower().replace("/", "_").replace("đ", "d")
+                        if folded and folded in doc_haystack:
+                            for did in doc_ids:
+                                if folded in did.lower():
+                                    matched_doc = did
+                                    break
+                        if matched_doc:
+                            break
+                    if matched_doc:
+                        found.append(
+                            SuggestedQuestion(
+                                question=q_text,
+                                category="factoid",
+                                label=f"⚖️ {matched_doc}",
+                                source_doc_id=matched_doc,
+                            )
+                        )
+                        if len(found) >= limit:
+                            break
+        except Exception:
+            return found
+        return found
+
+    def _ingest_structured_upload(
+        self,
+        file_path: Path,
+        *,
+        doc_id: str,
+        title: str | None,
+        max_docs: int = 25,
+    ) -> DocumentSummary:
+        """Nhận diện tự động tệp `.json`/`.jsonl` (ViQuAD, NamSyntax, thangvip, Docling JSONL)."""
+        try:
+            raw_text = file_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Tệp JSON/JSONL không hợp lệ chuẩn UTF-8.") from exc
+
+        suffix = file_path.suffix.lower()
+        parsed_docs: list[ParsedDoclingDocument] = []
+        extracted_questions: list[SuggestedQuestion] = []
+
+        if suffix == ".json":
+            try:
+                payload = json.loads(raw_text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Tệp JSON sai cú pháp: {exc}") from exc
+
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                # Định dạng UIT-ViQuAD 2.0 / SQuAD v2.0
+                for a_idx, article in enumerate(payload["data"]):
+                    art_title = normalize_nfc(str(article.get("title") or f"{doc_id}_{a_idx}"))
+                    for para in article.get("paragraphs", []):
+                        ctx = normalize_nfc(str(para.get("context") or "")).strip()
+                        if not ctx:
+                            continue
+                        p_doc_id = f"{doc_id}_p{len(parsed_docs) + 1:03d}"
+                        md = f"# {art_title}\n\n{ctx}"
+                        parsed_docs.append(
+                            self.parser.parse_markdown_text(
+                                md, doc_id=p_doc_id, title=art_title, source_path=file_path.name
+                            )
+                        )
+                        for qa in para.get("qas", [])[:2]:
+                            q_str = normalize_nfc(str(qa.get("question") or "")).strip()
+                            if q_str:
+                                is_imp = bool(qa.get("is_impossible", False))
+                                cat: QuestionCategory = "unanswerable" if is_imp else "factoid"
+                                extracted_questions.append(
+                                    SuggestedQuestion(
+                                        question=q_str,
+                                        category=cat,
+                                        label=self._category_label(cat),
+                                        source_doc_id=p_doc_id,
+                                    )
+                                )
+                        if len(parsed_docs) >= max_docs:
+                            break
+                    if len(parsed_docs) >= max_docs:
+                        break
+            else:
+                pretty = json.dumps(payload, ensure_ascii=False, indent=2)
+                md = f"# {title or doc_id}\n\n{pretty}"
+                parsed_docs.append(
+                    self.parser.parse_markdown_text(
+                        md, doc_id=doc_id, title=title or doc_id, source_path=file_path.name
+                    )
+                )
+        else:
+            rows: list[dict[str, Any]] = []
+            for line in raw_text.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Tệp JSONL chứa dòng JSON lỗi: {exc}") from exc
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            if not rows:
+                raise ValueError("Tệp JSONL không có bản ghi hợp lệ nào.")
+
+            first = rows[0]
+            if "markdown_content" in first and "doc_id" in first:
+                parsed_docs = [
+                    ParsedDoclingDocument.model_validate(r) for r in rows[: min(max_docs, 10)]
+                ]
+            elif "ground_truth_context" in first or "ground_truth_contexts" in first:
+                samples = [
+                    s
+                    for idx, r in enumerate(rows[:max_docs])
+                    if (s := parse_namsyntax_rag_row(r, index=idx)) is not None
+                ]
+                parsed_docs, _, _ = build_namsyntax_corpus_and_cases(samples, parser=self.parser)
+                for s in samples:
+                    cat = s.question_type
+                    extracted_questions.append(
+                        SuggestedQuestion(
+                            question=s.question,
+                            category=cat,
+                            label=self._category_label(cat),
+                        )
+                    )
+            elif "article_content" in first and "doc_name" in first:
+                for idx, r in enumerate(rows[:max_docs]):
+                    doc_item = parse_vlsp_legal_corpus_row(r, parser=self.parser)
+                    if doc_item is not None:
+                        parsed_docs.append(doc_item)
+                    for qa in parse_thangvip_qa_row(r, row_index=idx)[:2]:
+                        extracted_questions.append(
+                            SuggestedQuestion(
+                                question=qa.question,
+                                category="factoid",
+                                label=self._category_label("factoid"),
+                                source_doc_id=doc_item.doc_id if doc_item else None,
+                            )
+                        )
+            elif "question" in first and "answer" in first:
+                lines_md = [f"# {title or doc_id}"]
+                for idx, r in enumerate(rows[:max_docs], start=1):
+                    parsed_qa = parse_vlsp_qa_row(r, index=idx)
+                    if parsed_qa is None:
+                        continue
+                    lines_md.append(f"### Điều {idx}. {parsed_qa.question}\n{parsed_qa.answer}")
+                    extracted_questions.append(
+                        SuggestedQuestion(
+                            question=parsed_qa.question,
+                            category="factoid",
+                            label=self._category_label("factoid"),
+                            source_doc_id=doc_id,
+                        )
+                    )
+                parsed_docs.append(
+                    self.parser.parse_markdown_text(
+                        "\n\n".join(lines_md),
+                        doc_id=doc_id,
+                        title=title or doc_id,
+                        source_path=file_path.name,
+                    )
+                )
+            else:
+                pretty = "\n\n".join(json.dumps(r, ensure_ascii=False) for r in rows[:max_docs])
+                parsed_docs.append(
+                    self.parser.parse_markdown_text(
+                        f"# {title or doc_id}\n\n{pretty}",
+                        doc_id=doc_id,
+                        title=title or doc_id,
+                        source_path=file_path.name,
+                    )
+                )
+
+        if not parsed_docs:
+            raise ValueError("Không trích xuất được văn bản hợp lệ nào từ tệp đã tải lên.")
+
+        summaries = self.ingest_parsed_documents(parsed_docs)
+        if not summaries:
+            raise ValueError("Tài liệu tải lên không tạo được đoạn chunk hợp lệ.")
+
+        if extracted_questions:
+            self._register_suggested_questions(extracted_questions, prepend=True)
+        else:
+            for d in parsed_docs[:3]:
+                self._register_suggested_questions(
+                    self._auto_generate_questions_for_doc(d), prepend=True
+                )
+        return summaries[0]
+
+    def clear_all_documents(self) -> None:
+        """Xóa sạch toàn bộ tài liệu đang nạp trong bộ nhớ, SQLite, BM25 và vector store."""
+        with self._write_lock:
+            for doc_id in list(self._documents.keys()):
+                self.retriever.dense.store.delete_by_doc_id(doc_id)
+                self.docstore.delete_doc(doc_id)
+            self._documents.clear()
+            self._chunked.clear()
+            self._suggested_questions.clear()
+            self.retriever.bm25.fit([])
+
+    def delete_document(self, doc_id: str) -> dict[str, Any]:
+        """Xóa nguyên tử một tài liệu khỏi SQLite, Dense store, BM25 và danh sách gợi ý."""
+        key = normalize_nfc(doc_id).strip()
+        with self._write_lock:
+            if key not in self._documents:
+                raise KeyError(f"Không tìm thấy tài liệu có doc_id='{key}'.")
+            self.retriever.dense.store.delete_by_doc_id(key)
+            self.docstore.delete_doc(key)
+            self._documents.pop(key, None)
+            self._chunked.pop(key, None)
+            self._suggested_questions = [
+                q for q in self._suggested_questions if q.source_doc_id != key
+            ]
+            all_children = [ch for cd in self._chunked.values() for ch in cd.children]
+            self.retriever.bm25.fit(all_children)
+        return {"deleted": True, "doc_id": key}
+
+    def list_available_datasets(self) -> list[LocalDatasetInfo]:
+        """Liệt kê các bộ dữ liệu sẵn có trong workspace để nạp 1 chạm ngay từ giao diện Demo."""
+        raw_dir = self.cfg.resolve_path(self.cfg.base.paths.data_raw_dir)
+        tiny_reg = self.cfg.resolve_path(self.cfg.base.paths.tiny_regulation_path)
+        namsyntax_path = raw_dir / "namsyntax_legal_rag" / "legal_rag_benchmark.jsonl"
+        thangvip_path = raw_dir / "thangvip_legal_qa" / "legal_corpus_docs.jsonl"
+        viquad_val_path = raw_dir / "uit_viquad2" / "validation.json"
+
+        return [
+            LocalDatasetInfo(
+                dataset_id="namsyntax_legal_rag",
+                name="NamSyntax Legal RAG (3 nhánh: Factoid / Multi-hop / Unanswerable)",
+                description=(
+                    "Bộ pháp luật chuẩn RAG kèm sẵn câu hỏi đủ 3 nhánh để test Cascade Router, "
+                    "trích dẫn [1][2] và khả năng từ chối (Abstention)."
+                ),
+                available=namsyntax_path.is_file(),
+                num_items_hint="420 câu hỏi · 473 ngữ cảnh luật",
+                default_max_docs=30,
+            ),
+            LocalDatasetInfo(
+                dataset_id="thangvip_legal_qa",
+                name="Thangvip Pháp luật Việt Nam (Bộ luật đầy đủ + QA thật)",
+                description=(
+                    "Các văn bản Luật/Nghị định đầy đủ Điều/Khoản kèm câu hỏi hỏi đáp pháp luật "
+                    "thật đã đối khớp điều luật."
+                ),
+                available=thangvip_path.is_file(),
+                num_items_hint="141 văn bản luật · 29.145 cặp QA",
+                default_max_docs=5,
+            ),
+            LocalDatasetInfo(
+                dataset_id="uit_viquad2",
+                name="UIT-ViQuAD 2.0 (Validation — HasAns & NoAns)",
+                description=(
+                    "Đoạn văn đọc hiểu tiếng Việt kèm câu hỏi trả lời được (Extractive) "
+                    "và câu hỏi bẫy không có đáp án."
+                ),
+                available=viquad_val_path.is_file(),
+                num_items_hint="3.814 câu hỏi có nhãn",
+                default_max_docs=15,
+            ),
+            LocalDatasetInfo(
+                dataset_id="tiny_regulation",
+                name="Quy chế Đào tạo mẫu (có 2 bảng biểu Markdown)",
+                description=(
+                    "Tài liệu quy chế học vụ nhỏ gọn có bảng quy đổi thang điểm 4 và bảng "
+                    "học bổng, lý tưởng để demo tô sáng bảng."
+                ),
+                available=tiny_reg.is_file(),
+                num_items_hint="1 tài liệu · 2 bảng biểu",
+                default_max_docs=1,
+            ),
+        ]
+
+    def load_builtin_dataset(
+        self,
+        dataset_id: str,
+        *,
+        max_docs: int | None = None,
+        replace_existing: bool = False,
+    ) -> LoadDatasetResponse:
+        """Nạp 1 chạm bộ dữ liệu cục bộ vào QAService kèm bộ câu hỏi mẫu tương ứng."""
+        raw_dir = self.cfg.resolve_path(self.cfg.base.paths.data_raw_dir)
+        tiny_reg = self.cfg.resolve_path(self.cfg.base.paths.tiny_regulation_path)
+
+        if replace_existing:
+            self.clear_all_documents()
+
+        summaries: list[DocumentSummary] = []
+        new_questions: list[SuggestedQuestion] = []
+
+        if dataset_id == "tiny_regulation":
+            if not tiny_reg.is_file():
+                raise FileNotFoundError(f"Không tìm thấy quy chế mẫu tại {tiny_reg}.")
+            summaries = [self.ingest_file(tiny_reg)]
+            new_questions = [
+                SuggestedQuestion(
+                    question=q, category=cat, label=lbl, source_doc_id=summaries[0].doc_id
+                )
+                for q, cat, lbl in _TINY_DEFAULT_QUESTIONS
+            ]
+        elif dataset_id == "namsyntax_legal_rag":
+            bench_path = raw_dir / "namsyntax_legal_rag" / "legal_rag_benchmark.jsonl"
+            if not bench_path.is_file():
+                raise FileNotFoundError(
+                    f"Chưa tải bộ NamSyntax tại {bench_path}. "
+                    "Hãy chạy [Bước 2] hoặc `uv run python scripts/download_datasets.py`."
+                )
+            limit = max(1, max_docs or 30)
+            all_samples = load_legal_rag_benchmark_jsonl(bench_path)
+            # Chọn cân bằng đủ cả 3 nhánh factoid / multi-hop / unanswerable
+            buckets: dict[str, list[Any]] = {"factoid": [], "multi-hop": [], "unanswerable": []}
+            for s in all_samples:
+                buckets.setdefault(s.question_type, []).append(s)
+            chosen: list[Any] = []
+            idx_round = 0
+            while len(chosen) < min(limit, len(all_samples)):
+                progressed = False
+                for key in ("factoid", "multi-hop", "unanswerable"):
+                    if idx_round < len(buckets[key]):
+                        chosen.append(buckets[key][idx_round])
+                        progressed = True
+                        if len(chosen) >= limit:
+                            break
+                if not progressed:
+                    break
+                idx_round += 1
+
+            docs, _, _ = build_namsyntax_corpus_and_cases(chosen, parser=self.parser)
+            summaries = self.ingest_parsed_documents(docs)
+            for s in chosen:
+                cat: QuestionCategory = s.question_type
+                new_questions.append(
+                    SuggestedQuestion(
+                        question=s.question,
+                        category=cat,
+                        label=self._category_label(cat),
+                    )
+                )
+        elif dataset_id == "thangvip_legal_qa":
+            corpus_path = raw_dir / "thangvip_legal_qa" / "legal_corpus_docs.jsonl"
+            if not corpus_path.is_file():
+                raise FileNotFoundError(
+                    f"Chưa tải bộ thangvip tại {corpus_path}. "
+                    "Hãy chạy [Bước 2] hoặc `uv run python scripts/download_datasets.py`."
+                )
+            limit = max(1, max_docs or 5)
+            docs = load_parsed_documents_jsonl(corpus_path, max_documents=limit)
+            summaries = self.ingest_parsed_documents(docs)
+            loaded_ids = [s.doc_id for s in summaries]
+            val_path = raw_dir / "thangvip_legal_qa" / "val.jsonl"
+            if val_path.is_file():
+                new_questions.extend(
+                    self._load_matching_legal_qa_questions(val_path, loaded_ids, limit=18)
+                )
+            if not new_questions:
+                for d in docs[:3]:
+                    new_questions.extend(self._auto_generate_questions_for_doc(d))
+        elif dataset_id == "uit_viquad2":
+            val_path = raw_dir / "uit_viquad2" / "validation.json"
+            if not val_path.is_file():
+                raise FileNotFoundError(
+                    f"Chưa tải bộ UIT-ViQuAD 2.0 tại {val_path}. "
+                    "Hãy chạy [Bước 2] hoặc `uv run python scripts/download_datasets.py`."
+                )
+            limit = max(1, max_docs or 15)
+            raw_payload = json.loads(val_path.read_text(encoding="utf-8"))
+            docs_vq: list[ParsedDoclingDocument] = []
+            for a_idx, article in enumerate(raw_payload.get("data", [])):
+                art_title = normalize_nfc(str(article.get("title") or f"ViQuAD_{a_idx}"))
+                for para in article.get("paragraphs", []):
+                    ctx = normalize_nfc(str(para.get("context") or "")).strip()
+                    if not ctx:
+                        continue
+                    p_doc_id = f"viquad_val_{len(docs_vq) + 1:03d}"
+                    docs_vq.append(
+                        self.parser.parse_markdown_text(
+                            f"# {art_title}\n\n{ctx}",
+                            doc_id=p_doc_id,
+                            title=art_title,
+                            source_path="uit_viquad2/validation.json",
+                        )
+                    )
+                    for qa in para.get("qas", [])[:2]:
+                        q_str = normalize_nfc(str(qa.get("question") or "")).strip()
+                        if q_str:
+                            cat_vq: QuestionCategory = (
+                                "unanswerable" if qa.get("is_impossible") else "factoid"
+                            )
+                            new_questions.append(
+                                SuggestedQuestion(
+                                    question=q_str,
+                                    category=cat_vq,
+                                    label=self._category_label(cat_vq),
+                                    source_doc_id=p_doc_id,
+                                )
+                            )
+                    if len(docs_vq) >= limit:
+                        break
+                if len(docs_vq) >= limit:
+                    break
+            summaries = self.ingest_parsed_documents(docs_vq)
+        else:
+            raise ValueError(f"Mã bộ dữ liệu không hợp lệ: '{dataset_id}'.")
+
+        added_q = self._register_suggested_questions(new_questions, prepend=True)
+        return LoadDatasetResponse(
+            dataset_id=dataset_id,
+            documents_loaded=len(summaries),
+            total_parents=self.docstore.count(),
+            total_children=self.retriever.bm25.size,
+            sample_questions_added=added_q,
+            first_doc_id=summaries[0].doc_id if summaries else None,
+            documents=summaries,
+            suggested_questions=self.get_suggested_questions(limit=12),
+        )
+
+    def get_suggested_questions(
+        self,
+        *,
+        limit: int = 12,
+        doc_id: str | None = None,
+    ) -> list[SuggestedQuestion]:
+        """Trả về danh sách câu hỏi gợi ý động khớp với tài liệu/bộ dữ liệu đang nạp."""
+        with self._write_lock:
+            pool = list(self._suggested_questions)
+            if doc_id:
+                key = normalize_nfc(doc_id).strip()
+                doc_specific = [q for q in pool if q.source_doc_id == key]
+                if not doc_specific and key in self._documents:
+                    doc_specific = self._auto_generate_questions_for_doc(self._documents[key])
+                others = [q for q in pool if q.source_doc_id != key]
+                ordered = doc_specific + others
+            else:
+                ordered = pool
+        return ordered[: max(1, limit)]
 
     def ingest_document(
         self,

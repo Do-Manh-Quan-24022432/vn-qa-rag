@@ -589,3 +589,189 @@ def test_standalone_ui_proxy_and_docker_compose_artifacts(
     assert "/api/v1/ingest" in smoke_text
     assert "/api/v1/query/stream" in smoke_text
     assert "/api/v1/feedback" in smoke_text
+
+
+def test_ui_datasets_library_json_jsonl_upload_suggested_questions_and_delete(
+    configs_dir: Path,
+    project_root: Path,
+    tmp_path: Path,
+) -> None:
+    cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+    # Tạo thư mục data/raw giả lập cục bộ để test nạp 1 chạm độc lập trên mọi máy/CI
+    fake_raw = tmp_path / "raw"
+    ns_dir = fake_raw / "namsyntax_legal_rag"
+    ns_dir.mkdir(parents=True)
+    ns_rows = [
+        {
+            "sample_id": "ns_1",
+            "question": "Thời hạn cấp giấy phép môi trường tối đa bao nhiêu ngày?",
+            "ground_truth_contexts": [
+                "Thời hạn cấp giấy phép môi trường không quá 45 ngày đối với dự án cấp Bộ."
+            ],
+            "ground_truth_answer": "45 ngày",
+            "question_type": "factoid",
+            "is_unanswerable": False,
+        },
+        {
+            "sample_id": "ns_2",
+            "question": "So sánh quy chuẩn môi trường và tiêu chuẩn môi trường?",
+            "ground_truth_contexts": [
+                "Quy chuẩn môi trường là quy định bắt buộc áp dụng.",
+                "Tiêu chuẩn môi trường là quy định tự nguyện áp dụng.",
+            ],
+            "ground_truth_answer": "Quy chuẩn bắt buộc, tiêu chuẩn tự nguyện.",
+            "question_type": "multi-hop",
+            "is_unanswerable": False,
+        },
+        {
+            "sample_id": "ns_3",
+            "question": "Mức phạt tiền khi không có giấy phép môi trường là bao nhiêu?",
+            "ground_truth_contexts": [
+                "Thời hạn cấp giấy phép môi trường không quá 45 ngày đối với dự án cấp Bộ."
+            ],
+            "ground_truth_answer": "",
+            "question_type": "unanswerable",
+            "is_unanswerable": True,
+        },
+    ]
+    (ns_dir / "legal_rag_benchmark.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in ns_rows) + "\n",
+        encoding="utf-8",
+    )
+
+    test_cfg = cfg.model_copy(
+        update={
+            "base": cfg.base.model_copy(
+                update={
+                    "paths": cfg.base.paths.model_copy(
+                        update={"data_raw_dir": str(fake_raw)},
+                    )
+                }
+            )
+        }
+    )
+    service = QAService(
+        test_cfg,
+        docstore_path=tmp_path / "ui_datasets.db",
+        load_default_tiny_doc=True,
+    )
+    try:
+        app = create_app(service)
+        client = TestClient(app)
+
+        # 1. GET /api/v1/datasets liệt kê đủ 4 bộ & nhận diện bộ sẵn có
+        ds_resp = client.get("/api/v1/datasets")
+        assert ds_resp.status_code == 200
+        ds_map = {item["dataset_id"]: item for item in ds_resp.json()}
+        assert {"namsyntax_legal_rag", "thangvip_legal_qa", "uit_viquad2", "tiny_regulation"} <= (
+            set(ds_map.keys())
+        )
+        assert ds_map["namsyntax_legal_rag"]["available"] is True
+        assert ds_map["tiny_regulation"]["available"] is True
+
+        # 2. POST /api/v1/datasets/load nạp 1 chạm NamSyntax (thay thế dữ liệu cũ) + sinh câu hỏi
+        load_resp = client.post(
+            "/api/v1/datasets/load",
+            json={
+                "dataset_id": "namsyntax_legal_rag",
+                "max_docs": 3,
+                "replace_existing": True,
+            },
+        )
+        assert load_resp.status_code == 200
+        loaded = load_resp.json()
+        assert loaded["documents_loaded"] == 3
+        assert loaded["sample_questions_added"] == 3
+        assert loaded["first_doc_id"] is not None
+        cats = {q["category"] for q in loaded["suggested_questions"]}
+        assert {"factoid", "multi-hop", "unanswerable"} <= cats
+
+        # Hỏi thử ngay câu hỏi thật từ NamSyntax vừa nạp
+        q_resp = client.post(
+            "/api/v1/query",
+            json={"question": ns_rows[0]["question"], "mode": "auto_router"},
+        )
+        assert q_resp.status_code == 200
+        assert "45 ngày" in q_resp.json()["answer"]
+
+        # 3. Upload tệp .jsonl và .json (ViQuAD) trực tiếp qua POST /api/v1/ingest
+        jsonl_bytes = (json.dumps(ns_rows[0], ensure_ascii=False) + "\n").encode("utf-8")
+        up_jsonl = client.post(
+            "/api/v1/ingest",
+            files={"file": ("my_legal_data.jsonl", jsonl_bytes, "application/jsonl")},
+        )
+        assert up_jsonl.status_code == 201
+
+        viquad_payload = {
+            "version": "viquad_test",
+            "data": [
+                {
+                    "title": "Lịch sử Đại học",
+                    "paragraphs": [
+                        {
+                            "context": "Trường được thành lập năm 1995 tại Hà Nội.",
+                            "qas": [
+                                {
+                                    "id": "vq_1",
+                                    "question": "Trường được thành lập vào năm nào?",
+                                    "answers": [{"text": "năm 1995", "answer_start": 25}],
+                                    "is_impossible": False,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+        up_json = client.post(
+            "/api/v1/ingest",
+            files={
+                "file": (
+                    "viquad_sample.json",
+                    json.dumps(viquad_payload, ensure_ascii=False).encode("utf-8"),
+                    "application/json",
+                )
+            },
+        )
+        assert up_json.status_code == 201
+        created_vq_id = up_json.json()["doc_id"]
+
+        sug_resp = client.get("/api/v1/suggested-questions", params={"doc_id": created_vq_id})
+        assert sug_resp.status_code == 200
+        assert any(
+            "Trường được thành lập vào năm nào?" in item["question"] for item in sug_resp.json()
+        )
+
+        # 4. Dán Markdown mới tự sinh câu hỏi gợi ý theo Điều & Bảng và xóa tài liệu bằng DELETE
+        md_resp = client.post(
+            "/api/documents/ingest",
+            json={
+                "doc_id": "custom_policy_2026",
+                "title": "Quy định Thư viện 2026",
+                "content": (
+                    "### Điều 2. Số sách được mượn\n"
+                    "Sinh viên được mượn tối đa 6 cuốn sách trong 14 ngày.\n"
+                ),
+            },
+        )
+        assert md_resp.status_code == 201
+        sug_md = client.get("/api/v1/suggested-questions", params={"doc_id": "custom_policy_2026"})
+        assert sug_md.status_code == 200
+        assert any("Điều 2." in q["question"] for q in sug_md.json())
+
+        del_resp = client.delete("/api/documents/custom_policy_2026")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+        assert client.get("/api/documents/custom_policy_2026").status_code == 404
+
+        # 5. Kiểm chứng HTML/JS mới của UI có đủ Thư viện Data, câu hỏi động và reset viewerMode
+        html_text = client.get("/").text
+        js_text = client.get("/static/app.js").text
+        assert "open-datasets-btn" in html_text
+        assert ".json,.jsonl" in html_text
+        assert "doc-list" in html_text
+        assert "/api/v1/datasets/load" in js_text
+        assert "/api/v1/suggested-questions" in js_text
+        assert 'setViewerMode("full")' in js_text
+    finally:
+        service.close()

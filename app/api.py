@@ -18,8 +18,11 @@ from sse_starlette.sse import EventSourceResponse
 from app.service import (
     DocumentDetail,
     DocumentSummary,
+    LoadDatasetResponse,
+    LocalDatasetInfo,
     QAService,
     QueryMode,
+    SuggestedQuestion,
     create_default_service,
 )
 from src.generation.smart_router import CascadeQAResponse
@@ -88,6 +91,16 @@ class FeedbackRequest(BaseModel):
     @classmethod
     def ensure_nfc_feedback(cls, value: str) -> str:
         return normalize_nfc(value).strip() if isinstance(value, str) else value
+
+
+class LoadDatasetRequest(BaseModel):
+    """Yêu cầu nạp 1 chạm bộ dữ liệu cục bộ từ `data/raw/` hoặc `data/tiny/` vào Web Demo."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str = Field(min_length=1, max_length=64)
+    max_docs: int | None = Field(default=None, ge=1, le=200)
+    replace_existing: bool = False
 
 
 async def _read_upload_bounded(file: UploadFile, *, max_bytes: int) -> bytes:
@@ -242,6 +255,53 @@ def create_app(service: QAService | None = None) -> FastAPI:
     @app.get("/api/documents", response_model=list[DocumentSummary])
     def list_documents() -> list[DocumentSummary]:
         return _get_service().list_documents()
+
+    @app.get("/api/v1/datasets", response_model=list[LocalDatasetInfo])
+    def list_local_datasets() -> list[LocalDatasetInfo]:
+        """Liệt kê các bộ dữ liệu sẵn có trên máy để nạp 1 chạm từ giao diện Web UI."""
+        return _get_service().list_available_datasets()
+
+    @app.post("/api/v1/datasets/load", response_model=LoadDatasetResponse)
+    async def load_local_dataset(payload: LoadDatasetRequest) -> LoadDatasetResponse:
+        """Nạp 1 chạm bộ dữ liệu cục bộ vào chỉ mục và trả về câu hỏi gợi ý tương ứng."""
+        svc = _get_service()
+        try:
+            return await asyncio.to_thread(
+                svc.load_builtin_dataset,
+                payload.dataset_id,
+                max_docs=payload.max_docs,
+                replace_existing=payload.replace_existing,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+    @app.get("/api/v1/suggested-questions", response_model=list[SuggestedQuestion])
+    def suggested_questions(
+        limit: int = 12,
+        doc_id: str | None = None,
+    ) -> list[SuggestedQuestion]:
+        """Trả về bộ câu hỏi gợi ý động phù hợp với tài liệu/dữ liệu vừa nạp."""
+        return _get_service().get_suggested_questions(limit=limit, doc_id=doc_id)
+
+    @app.delete("/api/documents/{doc_id}")
+    async def delete_document(doc_id: str) -> dict[str, Any]:
+        """Xóa một tài liệu khỏi kho SQLite, BM25 và Vector Store."""
+        svc = _get_service()
+        try:
+            return await asyncio.to_thread(svc.delete_document, doc_id)
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(exc),
+            ) from exc
 
     @app.get("/api/documents/{doc_id}", response_model=DocumentDetail)
     def get_document(doc_id: str) -> DocumentDetail:
