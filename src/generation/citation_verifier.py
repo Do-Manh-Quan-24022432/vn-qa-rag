@@ -36,6 +36,13 @@ MONEY_QUERY_HINTS: tuple[str, ...] = (
     "đồng",
     "vnđ",
     "vnd",
+    "mức phạt",
+    "xử phạt",
+    "tiền phạt",
+    "kinh phí",
+    "chi trả",
+    "mức thuế",
+    "mức bồi thường",
 )
 MONEY_CONTEXT_HINTS: tuple[str, ...] = (
     "lệ phí",
@@ -49,19 +56,53 @@ MONEY_CONTEXT_HINTS: tuple[str, ...] = (
     "triệu",
     "nghìn",
     "ngàn",
+    "tỷ đồng",
+    "phạt tiền",
+    "xử phạt",
+    "mức phạt",
+    "kinh phí",
+    "ngân sách",
+    "bồi thường",
+    "mức thuế",
+)
+STRICT_QUANTITY_QUERY_HINTS: tuple[str, ...] = (
+    "bao nhiêu",
+    "mấy ngày",
+    "mấy tháng",
+    "mấy năm",
+    "mấy lần",
+    "mức phạt",
+    "mức xử phạt",
+    "mức phí",
+    "mức kinh phí",
+    "mức chi trả",
+    "mức thuế",
+    "tỷ lệ phần trăm",
+    "thời hạn cụ thể",
 )
 
 
 def is_money_query(question: str) -> bool:
-    """Kiểm tra câu hỏi có hỏi về mức tiền/lệ phí/chi phí hay không."""
+    """Kiểm tra câu hỏi có hỏi về mức tiền/lệ phí/chi phí/mức phạt hay không."""
     q_lower = normalize_nfc(question).lower()
     return any(hint in q_lower for hint in MONEY_QUERY_HINTS)
 
 
 def has_money_context(text: str) -> bool:
-    """Kiểm tra đoạn văn bản có chứa bằng chứng về tiền/lệ phí/miễn phí hay không."""
+    """Kiểm tra đoạn văn bản có chứa bằng chứng về tiền/lệ phí/xử phạt/kinh phí hay không."""
     t_lower = normalize_nfc(text).lower()
     return any(hint in t_lower for hint in MONEY_CONTEXT_HINTS)
+
+
+def is_strict_quantity_query(question: str) -> bool:
+    """Kiểm tra câu hỏi yêu cầu đích danh một định lượng/số liệu/thời hạn/mức phạt cụ thể."""
+    q_lower = normalize_nfc(question).lower()
+    return any(hint in q_lower for hint in STRICT_QUANTITY_QUERY_HINTS)
+
+
+def has_numeric_fact(text: str) -> bool:
+    """Kiểm tra đoạn văn bản có chứa ít nhất một con số cụ thể."""
+    return bool(_NUMBER_TOKEN_RE.search(normalize_nfc(text)))
 
 
 class VerifiedCitation(BaseModel):

@@ -35,7 +35,9 @@ from src.generation.citation_verifier import (
     CitationVerificationResult,
     VerifiedCitation,
     has_money_context,
+    has_numeric_fact,
     is_money_query,
+    is_strict_quantity_query,
 )
 from src.generation.generator import VerifiableRAGGenerator
 from src.ingestion.text_utils import (
@@ -287,6 +289,10 @@ class SmokeHeuristicExtractiveReader:
 
         q_lower = q_nfc.lower()
         asks_money = is_money_query(q_nfc)
+        asks_strict_qty = is_strict_quantity_query(q_nfc)
+        asks_quantity = asks_strict_qty or any(
+            kw in q_lower for kw in ("bao lâu", "tối thiểu", "tối đa", "mức")
+        )
 
         best_span: tuple[float, int, int, str] | None = None
         for sentence_match in re.finditer(r"(?:[^\n.]|\.(?=\d))+(?:\.|$)", c_nfc):
@@ -295,15 +301,18 @@ class SmokeHeuristicExtractiveReader:
                 continue
             if asks_money and not has_money_context(sent_text):
                 continue
+            if (
+                asks_strict_qty
+                and not has_numeric_fact(sent_text)
+                and not (asks_money and "miễn phí" in sent_text.lower())
+            ):
+                continue
             s_tokens = set(tokenize_for_bm25(sent_text, self.segmenter, lowercase=True))
             overlap = len(q_content & s_tokens) / len(q_content)
             if overlap < 0.45:
                 continue
 
             # Ưu tiên trích xuất span số/đơn vị cụ thể nếu câu hỏi hỏi về số lượng/thời hạn
-            asks_quantity = any(
-                kw in q_lower for kw in ("bao nhiêu", "bao lâu", "tối thiểu", "tối đa", "mức")
-            )
             if asks_quantity:
                 fact_matches = list(_FACT_SPAN_RE.finditer(sent_text))
                 if asks_money:
@@ -312,7 +321,7 @@ class SmokeHeuristicExtractiveReader:
                         for fm in fact_matches
                         if any(
                             u in fm.group(0).lower()
-                            for u in ("đồng", "vnđ", "vnd", "triệu", "nghìn", "ngàn", "%")
+                            for u in ("đồng", "vnđ", "vnd", "triệu", "nghìn", "ngàn", "tỷ", "%")
                         )
                     ]
                 if fact_matches:
@@ -326,6 +335,9 @@ class SmokeHeuristicExtractiveReader:
                     conf = min(0.95, 0.50 + 0.55 * overlap)
                     if best_span is None or conf > best_span[0]:
                         best_span = (conf, abs_start, abs_end, c_nfc[abs_start:abs_end])
+                    continue
+                if asks_strict_qty and not (asks_money and "miễn phí" in sent_text.lower()):
+                    # Không fallback trả bừa câu định nghĩa khi câu hỏi đòi con số/mức phạt cụ thể
                     continue
 
             abs_start = c_nfc.find(sent_text, sentence_match.start(), sentence_match.end())

@@ -15,7 +15,9 @@ from src.config import AppConfig, GeneratorConfig, QLoRAConfig
 from src.generation.citation_verifier import (
     CitationVerificationResult,
     has_money_context,
+    has_numeric_fact,
     is_money_query,
+    is_strict_quantity_query,
     verify_citations,
 )
 from src.generation.prompting import PromptBundle, build_verifiable_rag_prompt
@@ -359,11 +361,18 @@ class GroundedExtractiveSynthesisBackend:
             return normalize_nfc(generator_cfg.abstention_message)
 
         asks_money = is_money_query(prompt.question)
+        asks_strict_qty = is_strict_quantity_query(prompt.question)
 
         scored_units: list[tuple[float, int, str, set[str]]] = []
         for ctx in prompt.contexts:
             for unit in self._extract_candidate_units(ctx.text):
                 if asks_money and not has_money_context(unit):
+                    continue
+                if (
+                    asks_strict_qty
+                    and not has_numeric_fact(unit)
+                    and not (asks_money and "miễn phí" in unit.lower())
+                ):
                     continue
                 u_tokens = set(self._content_tokens(unit))
                 if not u_tokens:

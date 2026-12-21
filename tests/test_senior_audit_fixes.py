@@ -33,12 +33,19 @@ from src.extractive.predictor import FeatureLogits, postprocess_extractive_predi
 from src.extractive.trainer import resolve_eval_threshold
 from src.generation.citation_verifier import (
     compute_grounding_support,
+    is_money_query,
+    is_strict_quantity_query,
     normalize_vietnamese_number_token,
 )
 from src.generation.generator import OpenAICompatibleLLMBackend
 from src.generation.llm_client import ChatMessage, OpenAICompatibleAsyncLLMClient
 from src.generation.prompting import PromptBundle
-from src.generation.qlora_train import _build_sft_config_kwargs, _build_sft_trainer_kwargs
+from src.generation.qlora_train import (
+    _build_sft_config_kwargs,
+    _build_sft_trainer_kwargs,
+    load_vlsp_qa_jsonl,
+    resolve_sft_records,
+)
 from src.generation.router import (
     HFCheckpointExtractiveReader,
     SmokeHeuristicExtractiveReader,
@@ -1122,3 +1129,157 @@ def test_pass5_extractive_checkpoint_autoload_and_rag_eval_cli(
         nb_raw = (project_root / "notebooks" / nb_name).read_text(encoding="utf-8")
         assert "src.evaluation.rag_eval" in nb_raw
         assert "EXTRACTIVE_CHECKPOINT" in nb_raw
+
+
+def test_pass6_self_audit_quantity_abstention_atomic_index_resplit_and_benchmarks(
+    configs_dir: Path,
+    project_root: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+    seg = create_word_segmenter(cfg.base.nlp, project_root=project_root)
+
+    # 1. Hard-Negative pháp luật đòi mức phạt/thời hạn nhưng ngữ cảnh chỉ định nghĩa -> phải Abstain
+    q_fine = "Mức phạt đối với tổ chức không có Giấy phép môi trường là bao nhiêu?"
+    q_days = "Thời hạn cụ thể đăng ký môi trường là bao nhiêu ngày?"
+    assert is_money_query(q_fine) is True
+    assert is_strict_quantity_query(q_fine) is True
+    assert is_strict_quantity_query(q_days) is True
+
+    smoke_reader = SmokeHeuristicExtractiveReader(seg)
+    def_ctx = (
+        "Giấy phép môi trường là văn bản do cơ quan quản lý nhà nước có thẩm quyền cấp "
+        "cho tổ chức, cá nhân có hoạt động sản xuất, kinh doanh."
+    )
+    assert smoke_reader.extract(q_fine, def_ctx, example_id="hn_fine").is_unanswerable is True
+    assert smoke_reader.extract(q_days, def_ctx, example_id="hn_days").is_unanswerable is True
+
+    # Câu có số liệu thật vẫn trích xuất chính xác 100%
+    valid_ctx = "Thời hạn cụ thể đăng ký môi trường đối với cơ sở sản xuất là 30 ngày."
+    ok_pred = smoke_reader.extract(q_days, valid_ctx, example_id="ok_days")
+    assert ok_pred.is_unanswerable is False
+    assert ok_pred.answer == "30 ngày"
+
+    # 2. build_vlsp_combo1_index không ghi đè tệp nguồn khi skip_export_write=True
+    src_doc = parse_vlsp_legal_corpus_row(
+        {
+            "doc_name": "Luật Môi trường số 72/2020/QH14",
+            "doc_type_name": "Luật",
+            "article_content": "Điều 39. Đối tượng phải có giấy phép môi trường.\n1. Dự án nhóm I.",
+        }
+    )
+    assert src_doc is not None
+    same_jsonl = tmp_path / "same_corpus.jsonl"
+    same_jsonl.write_text("SENTINEL_UNTOUCHED\n", encoding="utf-8")
+    ret, stats = build_vlsp_combo1_index(
+        cfg,
+        [src_doc],
+        docstore_path=tmp_path / "idx.db",
+        bm25_index_path=tmp_path / "bm25.json",
+        export_jsonl_path=same_jsonl,
+        skip_export_write=True,
+    )
+    ret.docstore.close()
+    assert same_jsonl.read_text(encoding="utf-8") == "SENTINEL_UNTOUCHED\n"
+    assert stats["indexed_doc_ids"] == ["law_72_2020_QH14"]
+
+    # 3. qlora_train đọc trực tiếp JSONL pre-parsed (thangvip) + không tách đôi khi no_resplit=True
+    thangvip_jsonl = tmp_path / "train.jsonl"
+    rows = [
+        {
+            "sample_id": f"law_qa_0000{i}_00",
+            "system_prompt": "",
+            "question": f"Câu hỏi pháp luật mẫu số {i}?",
+            "answer": f"Trả lời căn cứ Điều {i + 1}.",
+            "cited_law_refs": [f"Điều {i + 1}"],
+            "messages": [
+                {"role": "user", "content": f"Câu hỏi pháp luật mẫu số {i}?"},
+                {"role": "assistant", "content": f"Trả lời căn cứ Điều {i + 1}."},
+            ],
+        }
+        for i in range(10)
+    ]
+    thangvip_jsonl.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    loaded = load_vlsp_qa_jsonl(thangvip_jsonl)
+    assert len(loaded) == 10 and loaded[0].sample_id == "law_qa_00000_00"
+    recs_full = resolve_sft_records(
+        cfg,
+        dataset_source="vlsp_qa_jsonl",
+        dataset_path=thangvip_jsonl,
+        no_resplit=True,
+    )
+    assert len(recs_full) == 10
+
+    # 4. Retrieval benchmark CLI `--source rag_benchmark` & bảng phân rã 3 nhánh của rag_eval
+    bench_jsonl = tmp_path / "bench.jsonl"
+    bench_rows = [
+        {
+            "sample_id": "b1",
+            "question": "Thời hạn cấp giấy phép là bao nhiêu ngày?",
+            "ground_truth_contexts": ["Thời hạn cấp giấy phép tối đa là 45 ngày."],
+            "ground_truth_answer": "45 ngày",
+            "question_type": "factoid",
+            "is_unanswerable": False,
+        },
+        {
+            "sample_id": "b2",
+            "question": "So sánh quy chuẩn và tiêu chuẩn môi trường?",
+            "ground_truth_contexts": [
+                "Quy chuẩn môi trường bắt buộc áp dụng.",
+                "Tiêu chuẩn môi trường tự nguyện áp dụng.",
+            ],
+            "ground_truth_answer": "Quy chuẩn bắt buộc, tiêu chuẩn tự nguyện.",
+            "question_type": "multi-hop",
+            "is_unanswerable": False,
+        },
+        {
+            "sample_id": "b3",
+            "question": "Mức phạt tiền khi vi phạm đăng ký là bao nhiêu?",
+            "ground_truth_contexts": ["Thời hạn cấp giấy phép tối đa là 45 ngày."],
+            "ground_truth_answer": "",
+            "question_type": "unanswerable",
+            "is_unanswerable": True,
+        },
+    ]
+    bench_jsonl.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in bench_rows) + "\n",
+        encoding="utf-8",
+    )
+    rc_ret = retrieval_eval.main(
+        [
+            "--config-dir",
+            str(configs_dir),
+            "--source",
+            "rag_benchmark",
+            "--dataset-path",
+            str(bench_jsonl),
+            "--output-dir",
+            str(tmp_path / "ret_out"),
+        ]
+    )
+    assert rc_ret == 0
+    ret_stdout = capsys.readouterr().out
+    for mode_lbl in ("`bm25`", "`dense`", "`hybrid_rrf`", "`hybrid_rerank`"):
+        assert mode_lbl in ret_stdout
+
+    rc_rag = rag_eval.main(
+        [
+            "--config-dir",
+            str(configs_dir),
+            "--source",
+            "rag_benchmark",
+            "--dataset-path",
+            str(bench_jsonl),
+            "--output-dir",
+            str(tmp_path / "rag_out"),
+        ]
+    )
+    assert rc_rag == 0
+    rag_stdout = capsys.readouterr().out
+    assert "Phân rã Chất lượng theo Loại câu hỏi" in rag_stdout
+    for qtype_lbl in ("`factoid`", "`multi-hop`", "`unanswerable`"):
+        assert qtype_lbl in rag_stdout

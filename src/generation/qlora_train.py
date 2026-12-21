@@ -18,6 +18,7 @@ from src.generation.prompting import format_qlora_sft_example
 from src.ingestion.hf_datasets import (
     VLSP2025QASample,
     load_vlsp_qa_non_reasoning,
+    parse_thangvip_qa_row,
     parse_vlsp_qa_row,
     split_vlsp_qa_deterministic,
 )
@@ -102,18 +103,29 @@ def build_qlora_sft_records_from_vlsp_qa(
 
 
 def load_vlsp_qa_jsonl(jsonl_path: Path) -> list[VLSP2025QASample]:
-    """Đọc tệp JSONL cục bộ định dạng VLSP 2025 QA (`text` ChatML hoặc `messages`)."""
+    """Đọc tệp JSONL QA pháp luật (`VLSP2025QASample`, `thangvip` hoặc ChatML `text`)."""
     if not jsonl_path.is_file():
-        raise FileNotFoundError(f"Không tìm thấy tệp dữ liệu VLSP QA JSONL: {jsonl_path}")
+        raise FileNotFoundError(f"Không tìm thấy tệp dữ liệu Legal QA JSONL: {jsonl_path}")
     samples: list[VLSP2025QASample] = []
     with jsonl_path.open("r", encoding="utf-8") as fh:
         for idx, line in enumerate(fh):
             stripped = line.strip()
             if not stripped:
                 continue
-            parsed = parse_vlsp_qa_row(json.loads(stripped), index=idx)
-            if parsed is not None:
-                samples.append(parsed)
+            row = json.loads(stripped)
+            if (
+                isinstance(row, dict)
+                and "sample_id" in row
+                and "question" in row
+                and "answer" in row
+            ):
+                samples.append(VLSP2025QASample.model_validate(row))
+            elif isinstance(row, dict) and isinstance(row.get("generated_qa_pairs"), list):
+                samples.extend(parse_thangvip_qa_row(row, row_index=idx))
+            else:
+                parsed = parse_vlsp_qa_row(row, index=idx)
+                if parsed is not None:
+                    samples.append(parsed)
     return samples
 
 
@@ -123,6 +135,7 @@ def resolve_sft_records(
     dataset_source: str = "viquad_json",
     dataset_path: Path | None = None,
     max_samples: int | None = None,
+    no_resplit: bool = False,
 ) -> list[dict[str, Any]]:
     """Nạp mẫu SFT QLoRA theo nguồn cấu hình (`viquad_json`, `vlsp_qa_hf`, `vlsp_qa_jsonl`)."""
     if dataset_source == "viquad_json":
@@ -140,12 +153,15 @@ def resolve_sft_records(
     else:
         raise ValueError(f"Nguồn dữ liệu QLoRA không hỗ trợ: {dataset_source}")
 
-    train_samples, _, _ = split_vlsp_qa_deterministic(
-        all_samples,
-        val_ratio=qa_cfg.val_ratio,
-        test_ratio=qa_cfg.test_ratio,
-        seed=cfg.base.project.seed,
-    )
+    if no_resplit:
+        train_samples = all_samples
+    else:
+        train_samples, _, _ = split_vlsp_qa_deterministic(
+            all_samples,
+            val_ratio=qa_cfg.val_ratio,
+            test_ratio=qa_cfg.test_ratio,
+            seed=cfg.base.project.seed,
+        )
     limit = max_samples if max_samples is not None else qa_cfg.max_train_samples
     if limit is not None:
         train_samples = train_samples[:limit]
@@ -280,6 +296,7 @@ def run_qlora_training(
     max_samples: int | None = None,
     output_dir: Path | None = None,
     overfit_only: bool = False,
+    no_resplit: bool = False,
 ) -> dict[str, Any]:
     """Chạy huấn luyện hoặc Overfit-1-Batch QLoRA 4-bit trên Google Colab GPU."""
     qlora = cfg.generation.qlora
@@ -292,6 +309,7 @@ def run_qlora_training(
         dataset_source=dataset_source,
         dataset_path=dataset_path,
         max_samples=max_samples,
+        no_resplit=no_resplit,
     )
     if overfit_only:
         records = records[: max(2, qlora.per_device_train_batch_size)]
@@ -398,6 +416,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset-path", type=Path, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument(
+        "--no-resplit",
+        action="store_true",
+        help="Dùng trọn vẹn tệp JSONL đã tách sẵn (ví dụ data/raw/thangvip_legal_qa/train.jsonl).",
+    )
     return parser
 
 
@@ -411,6 +434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             dataset_source=args.dataset_source,
             dataset_path=args.dataset_path,
             max_samples=args.max_samples,
+            no_resplit=args.no_resplit,
         )
         out_file = (args.output_dir or cfg.resolve_path(cfg.base.paths.data_processed_dir)) / (
             "qlora_sft.jsonl"
@@ -426,6 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_samples=args.max_samples,
         output_dir=args.output_dir,
         overfit_only=(args.mode == "overfit"),
+        no_resplit=args.no_resplit,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if args.mode == "overfit":

@@ -327,6 +327,67 @@ def run_tiny_retrieval_smoke_benchmark(
             docstore.close()
 
 
+def run_rag_benchmark_retrieval_eval(
+    cfg: AppConfig | None = None,
+    *,
+    dataset_path: Path | None = None,
+    max_cases: int | None = None,
+    output_dir: Path | None = None,
+    benchmark_samples: Sequence[object] | None = None,
+) -> Combo1RetrievalBenchmarkReport:
+    """Chạy Ablation 4 cấu hình (`bm25`, `dense`, `hybrid_rrf`, `hybrid_rerank`) trên RAG luật."""
+    from src.ingestion.docling_parser import DoclingDocumentParser
+    from src.ingestion.hf_datasets import (
+        build_namsyntax_corpus_and_cases,
+        load_legal_rag_benchmark,
+        load_legal_rag_benchmark_jsonl,
+    )
+    from src.ingestion.parent_child_chunker import ParentChildChunker, SQLiteParentDocstore
+
+    active_cfg = cfg or load_config()
+    if benchmark_samples is not None:
+        samples = list(benchmark_samples)
+    elif dataset_path is not None and dataset_path.is_file():
+        samples = load_legal_rag_benchmark_jsonl(dataset_path)
+    else:
+        local_raw = (
+            active_cfg.resolve_path(active_cfg.base.paths.data_raw_dir)
+            / "namsyntax_legal_rag"
+            / "legal_rag_benchmark.jsonl"
+        )
+        if local_raw.is_file():
+            samples = load_legal_rag_benchmark_jsonl(local_raw)
+        else:
+            samples = load_legal_rag_benchmark(active_cfg)
+
+    parser = DoclingDocumentParser(active_cfg.rag.docling)
+    docs, ret_cases, _ = build_namsyntax_corpus_and_cases(
+        samples,  # type: ignore[arg-type]
+        parser=parser,
+        repo_id=active_cfg.base.datasets.rag_benchmark.hf_repo_id,
+    )
+    if max_cases is not None:
+        ret_cases = ret_cases[:max_cases]
+    if not ret_cases:
+        raise ValueError("Không có câu hỏi đánh giá truy hồi nào hợp lệ trong bộ RAG benchmark.")
+
+    with tempfile.TemporaryDirectory(prefix="vn_qa_rag_ret_") as tmp_dir:
+        docstore = SQLiteParentDocstore(Path(tmp_dir) / "docstore.db")
+        try:
+            chunker = ParentChildChunker(active_cfg.rag.chunking, docstore=docstore)
+            chunked_docs = [chunker.chunk(doc) for doc in docs]
+            retriever = Combo1HybridRetriever(active_cfg, docstore=docstore)
+            retriever.index_chunked_documents(chunked_docs)
+            return run_combo1_retrieval_benchmark(
+                retriever,
+                ret_cases,
+                active_cfg,
+                output_dir=output_dir,
+            )
+        finally:
+            docstore.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -336,17 +397,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--config-dir", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument(
+        "--source",
+        choices=("tiny", "rag_benchmark"),
+        default=None,
+        help="Nguồn benchmark: `tiny` (quy chế mẫu) hoặc `rag_benchmark` (NamSyntax 245 câu luật).",
+    )
+    parser.add_argument("--dataset-path", type=Path, default=None)
+    parser.add_argument("--max-cases", type=int, default=None)
+    parser.add_argument(
         "--tiny-smoke",
         action="store_true",
         help="Chạy benchmark nhanh 4 cấu hình trên data/tiny/quy_che_dao_tao_mau.md.",
     )
     args = parser.parse_args(argv)
-    if not args.tiny_smoke:
-        parser.error(
-            "Hiện CLI trực tiếp hỗ trợ --tiny-smoke (với VLSP 2025 dùng build_vlsp_index)."
-        )
+    source = args.source or ("tiny" if args.tiny_smoke else None)
+    if source is None:
+        parser.error("Hãy chọn --tiny-smoke hoặc --source {tiny,rag_benchmark}.")
     cfg = load_config(args.config_dir)
-    report = run_tiny_retrieval_smoke_benchmark(cfg, output_dir=args.output_dir)
+    if source == "rag_benchmark":
+        report = run_rag_benchmark_retrieval_eval(
+            cfg,
+            dataset_path=args.dataset_path,
+            max_cases=args.max_cases,
+            output_dir=args.output_dir,
+        )
+    else:
+        report = run_tiny_retrieval_smoke_benchmark(cfg, output_dir=args.output_dir)
     print(f"=== BẢNG BENCHMARK TRUY HỒI 4 CẤU HÌNH ({report.run_id}) ===")
     print(report.markdown_table)
     return 0

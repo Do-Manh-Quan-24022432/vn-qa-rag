@@ -58,8 +58,11 @@ uv run ruff format --check .
 uv run uvicorn app.api:app --reload
 
 # 4. Chạy CLI đánh giá nhanh Milestone 3 (Retrieval 4 cấu hình) & Milestone 4 (RAG / Hallucination)
-uv run python -m src.evaluation.retrieval_eval --tiny-smoke
-uv run python -m src.evaluation.rag_eval --source tiny
+uv run python -m src.evaluation.retrieval_eval --source rag_benchmark
+uv run python -m src.evaluation.rag_eval --source rag_benchmark
+
+# 5. Chạy tổng hợp trọn bộ thực nghiệm M2–M4 xuất báo cáo Markdown (outputs/reports/local_baseline_report.md)
+uv run python scripts/run_full_local_benchmark.py
 ```
 
 Mở trình duyệt tại `http://127.0.0.1:8000` (hoặc chạy riêng dịch vụ UI qua `uv run python -m app.ui` trên cổng `8501`) để:
@@ -102,4 +105,23 @@ Mọi notebook đều tích hợp sẵn bảng chọn tham số `#@param`, cơ c
 0. **Chạy trọn bộ 1 chạm (`notebooks/00_run_all_colab.ipynb`)**: Chỉ việc mở trên Colab GPU → tích chọn bước muốn chạy ở Cell 1 → nhấn `Runtime → Run all` để chạy lần lượt Cổng chất lượng (`pytest` + `ruff` + `smoke_test.sh`), Milestone 2–4 và mở thẳng Web UI Demo Highlight Trích dẫn ngay trên Colab.
 1. **Milestone 2 — Extractive QA (`notebooks/01_train_extractive_colab.ipynb`)**: Overfit-1-Batch → huấn luyện `taidng/UIT-ViQuAD2.0` (`python -m src.extractive.trainer --mode train --use-hf-dataset --device cuda`) → chấm tập `test` và lưu checkpoint + `threshold.json` + JSONL logs về Google Drive.
 2. **Milestone 3–5 — Indexing, Retrieval Benchmark & RAG Eval (`notebooks/03_build_vlsp_rag_eval_colab.ipynb`)**: Tải `longstnguyen/vlsp2025-legal-corpus` + `vlsp2025-qa-non-reasoning` → tạo SQLite `docstore.db`, BM25 index, Qdrant `BAAI/bge-m3`, `vlsp_legal_docs.jsonl`, chạy benchmark Retrieval 4 cấu hình + chấm Milestone 4 (`python -m src.evaluation.rag_eval --source vlsp_qa_hf`), hiển thị bảng Markdown và tùy chọn mở ngay Web UI Demo (tự động nạp `EXTRACTIVE_CHECKPOINT` nếu đã train ở M2).
-3. **Milestone 4 — QLoRA 4-bit (`notebooks/02_train_qlora_colab.ipynb`)**: Xem trước SFT ChatML NFC → Overfit-1-Batch → huấn luyện `python -m src.generation.qlora_train --mode train --dataset-source vlsp_qa_hf` và lưu LoRA adapter về Google Drive.
+3. **Milestone 4 — QLoRA 4-bit (`notebooks/02_train_qlora_colab.ipynb`)**: Xem trước SFT ChatML NFC → Overfit-1-Batch → huấn luyện `python -m src.generation.qlora_train --mode train --dataset-source vlsp_qa_hf` (hoặc `--dataset-source vlsp_qa_jsonl --dataset-path data/raw/thangvip_legal_qa/train.jsonl --no-resplit`) và lưu LoRA adapter về Google Drive.
+
+## Kết quả Thực nghiệm Baseline Cục bộ (CPU Offline — `NamSyntax/Vietnamese-Legal-QA-RAG`, 420 mẫu)
+
+Tái lập 1 chạm bằng `uv run python scripts/run_full_local_benchmark.py` (xuất báo cáo tại `outputs/reports/local_baseline_report.md`):
+
+- **Milestone 2 (Overfit-1-Batch)**: `passed=True`, Loss `4.8903 → 0.058225`, `Overall / HasAns / NoAns EM = 1.0000`.
+- **Milestone 3 (Ablation 4 cấu hình trên 245 câu hỏi pháp luật trả lời được)**:
+  - `bm25`: `Recall@1 = 0.7599` · `Recall@3 = 0.9068` · **`Recall@5 = 0.9415`** · `MRR@5 = 0.9078` · `NDCG@5 = 0.8980`
+  - `hybrid_rrf`: `Recall@1 = 0.7415` · `Recall@3 = 0.8986` · **`Recall@5 = 0.9293`** · `MRR@5 = 0.8923` · `NDCG@5 = 0.8830`
+- **Milestone 4 (Cascade Smart Router trên trọn bộ 420 mẫu 3 nhánh, Latency P50 = `51.38 ms`, P95 = `98.94 ms`)**:
+
+| Loại câu hỏi | Số mẫu | Faithfulness | Context Recall | Abstention Acc | Hallucination | Route (Extractive / RAG / Abstain) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `factoid` | 142 | `1.0000` | `0.9380` | `0.9859` | **`0.0000`** | `118 / 22 / 2` |
+| `multi-hop` | 103 | `1.0000` | `0.8766` | `1.0000` | **`0.0000`** | `78 / 25 / 0` |
+| `unanswerable` | 175 | `1.0000` | `1.0000` | `0.5486` | `0.4514` | `26 / 53 / 96` |
+| **Tổng cộng** | **420** | **`1.0000`** | **`0.9488`** | **`0.8071`** | **`0.1881`** | **`222 / 100 / 98`** |
+
+> Error Analysis trên 175 mẫu Hard Negative `unanswerable` là đường cơ sở (baseline) rõ ràng để đối chiếu mức cải thiện khi bật **PhoBERT-v2 fine-tuned No-Answer threshold + BGE-M3 + BGE-Reranker-v2-m3 + LLM** trên Google Colab GPU.

@@ -618,21 +618,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
         )
         split_tag = split_name or "local"
-        eval_res, _, sweep = evaluate_extractive_model(
+        ts_tag = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        eval_log_dir = eval_cfg.resolve_path(eval_cfg.base.paths.eval_log_dir)
+        eval_res, preds_map, sweep = evaluate_extractive_model(
             model,
             tokenizer,
             examples,
             eval_cfg,
             tune_threshold=should_tune,
-            log_dir=eval_cfg.resolve_path(eval_cfg.base.paths.eval_log_dir),
-            run_id=f"extractive_eval_{split_tag}_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}",
+            log_dir=eval_log_dir,
+            run_id=f"extractive_eval_{split_tag}_{ts_tag}",
             milestone=f"milestone_2_eval_{split_tag}",
         )
-        payload = {
+        is_blind_test = len(examples) > 0 and eval_res.has_ans.total == 0
+        pred_file: str | None = None
+        if is_blind_test:
+            eval_log_dir.mkdir(parents=True, exist_ok=True)
+            out_pred = eval_log_dir / f"predictions_{split_tag}_{ts_tag}.json"
+            out_pred.write_text(
+                json.dumps(
+                    {ex_id: pred.answer for ex_id, pred in preds_map.items()},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            pred_file = str(out_pred.resolve())
+        payload: dict[str, object] = {
             "eval_result": eval_res.model_dump(mode="json"),
             "best_threshold": sweep.best_threshold if sweep else resolved_thr,
             "threshold_source": "tuned_on_eval_split" if sweep else thr_source,
+            "is_blind_test": is_blind_test,
         }
+        if is_blind_test:
+            payload["predictions_path"] = pred_file
+            payload["warning"] = (
+                "Tập đánh giá này là blind test (HasAns=0, không có nhãn vàng). "
+                "Hãy dùng --eval-split validation để đo EM/F1 chính thức."
+            )
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 

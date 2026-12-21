@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 from src.config import AppConfig, load_config
-from src.evaluation.retrieval_eval import run_combo1_retrieval_benchmark
+from src.evaluation.retrieval_eval import (
+    run_combo1_retrieval_benchmark,
+    target_matches_haystack,
+)
 from src.ingestion.docling_parser import ParsedDoclingDocument
 from src.ingestion.hf_datasets import (
     iter_vlsp_legal_corpus,
@@ -47,6 +51,7 @@ def build_vlsp_combo1_index(
     docstore_path: Path | None = None,
     bm25_index_path: Path | None = None,
     export_jsonl_path: Path | None = None,
+    skip_export_write: bool = False,
     embedder: DenseEmbedderProtocol | None = None,
     vector_store: ChildVectorStoreProtocol | None = None,
     reranker: RerankerProtocol | None = None,
@@ -85,13 +90,18 @@ def build_vlsp_combo1_index(
     batch_limit = max(1, cfg.rag.dense.upsert_batch_size)
     pending_children: list[Combo1ChildChunk] = []
     all_children_for_bm25: list[Combo1ChildChunk] = []
+    indexed_doc_ids: list[str] = []
     num_docs = 0
     num_parents = 0
 
-    with resolved_export.open("w", encoding="utf-8") as export_fh:
+    tmp_export = resolved_export.with_name(f".{resolved_export.name}.tmp")
+    export_fh = None if skip_export_write else tmp_export.open("w", encoding="utf-8")
+    try:
         for doc in docs:
             num_docs += 1
-            export_fh.write(json.dumps(doc.model_dump(mode="json"), ensure_ascii=False) + "\n")
+            indexed_doc_ids.append(doc.doc_id)
+            if export_fh is not None:
+                export_fh.write(json.dumps(doc.model_dump(mode="json"), ensure_ascii=False) + "\n")
             chunked = chunker.chunk(doc, persist_parents=False)
             docstore.replace_document(doc, chunked.parents)
             num_parents += len(chunked.parents)
@@ -101,10 +111,25 @@ def build_vlsp_combo1_index(
             if len(pending_children) >= batch_limit:
                 retriever.dense.index_children(pending_children)
                 pending_children.clear()
+    except Exception:
+        if export_fh is not None:
+            export_fh.close()
+        if tmp_export.exists():
+            tmp_export.unlink(missing_ok=True)
+        docstore.close()
+        raise
+    finally:
+        if export_fh is not None and not export_fh.closed:
+            export_fh.close()
 
     if num_docs == 0:
+        if tmp_export.exists():
+            tmp_export.unlink(missing_ok=True)
         docstore.close()
-        raise ValueError("Danh sách văn bản pháp luật VLSP 2025 không được rỗng.")
+        raise ValueError("Danh sách văn bản pháp luật không được rỗng.")
+
+    if not skip_export_write and tmp_export.is_file():
+        os.replace(tmp_export, resolved_export)
 
     if pending_children:
         retriever.dense.index_children(pending_children)
@@ -117,6 +142,7 @@ def build_vlsp_combo1_index(
         "num_documents": num_docs,
         "num_parents": num_parents,
         "num_children": len(all_children_for_bm25),
+        "indexed_doc_ids": indexed_doc_ids,
         "docstore_path": str(resolved_db.resolve()),
         "bm25_index_path": str(resolved_bm25.resolve()),
         "export_jsonl_path": str(resolved_export.resolve()),
@@ -156,10 +182,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = load_config(args.config_dir)
     segmenter = create_word_segmenter(cfg.base.nlp, project_root=cfg.project_root)
 
+    resolved_export_path = args.export_jsonl_path or cfg.resolve_path(
+        cfg.base.datasets.legal_corpus.export_jsonl_path
+    )
+    skip_export = False
     if args.source == "jsonl":
         source_path = args.jsonl_path or cfg.resolve_path(
             cfg.base.datasets.legal_corpus.export_jsonl_path
         )
+        skip_export = source_path.resolve() == resolved_export_path.resolve()
         docs: Iterable[ParsedDoclingDocument] = load_parsed_documents_jsonl(
             source_path, max_documents=args.max_docs
         )
@@ -197,13 +228,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         docs,
         docstore_path=args.docstore_path,
         bm25_index_path=args.bm25_index_path,
-        export_jsonl_path=args.export_jsonl_path,
+        export_jsonl_path=resolved_export_path,
+        skip_export_write=skip_export,
         embedder=embedder,
         vector_store=vector_store,
         reranker=reranker,
     )
 
-    output: dict[str, Any] = {"index_stats": stats}
+    indexed_haystack = " ".join(stats.get("indexed_doc_ids", []))
+    output: dict[str, Any] = {
+        "index_stats": {k: v for k, v in stats.items() if k != "indexed_doc_ids"}
+    }
     try:
         if args.run_retrieval_eval:
             qa_cfg = cfg.base.datasets.legal_qa
@@ -219,7 +254,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.max_eval_queries is not None
                 else qa_cfg.max_eval_samples
             )
-            cases = vlsp_samples_to_retrieval_cases(val_samples, max_cases=max_q)
+            raw_cases = vlsp_samples_to_retrieval_cases(val_samples, max_cases=None)
+            # Khi lập chỉ mục tập con (--max-docs), chỉ chấm câu hỏi có tài liệu đích trong chỉ mục
+            in_corpus_cases = [
+                c
+                for c in raw_cases
+                if any(
+                    target_matches_haystack(t.split("::", 1)[0], indexed_haystack)
+                    for t in c.relevant_targets
+                    if "::" in t
+                )
+                or all("::" not in t for t in c.relevant_targets)
+            ]
+            cases = (
+                (in_corpus_cases or raw_cases)[:max_q]
+                if max_q is not None
+                else (in_corpus_cases or raw_cases)
+            )
+            output["retrieval_eval_scope"] = {
+                "total_val_cases": len(raw_cases),
+                "in_corpus_cases": len(in_corpus_cases),
+                "evaluated_cases": len(cases),
+            }
             if cases:
                 report = run_combo1_retrieval_benchmark(
                     retriever,

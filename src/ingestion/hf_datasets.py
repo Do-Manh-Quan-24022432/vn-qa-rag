@@ -1117,6 +1117,7 @@ def build_namsyntax_corpus_and_cases(
                 reference_answer=sample.ground_truth_answer,
                 expected_targets=[] if sample.is_unanswerable else target_ids,
                 is_unanswerable=sample.is_unanswerable,
+                question_type=sample.question_type,
             )
         )
 

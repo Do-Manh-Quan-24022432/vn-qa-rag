@@ -86,6 +86,7 @@ class RAGSampleMetrics(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sample_id: str
+    question_type: str | None = None
     route: str
     faithfulness: float = Field(ge=0.0, le=1.0)
     answer_relevancy: float = Field(ge=0.0, le=1.0)
@@ -367,6 +368,7 @@ class Combo1RAGEvalCase(BaseModel):
     reference_answer: str = ""
     expected_targets: list[str] = Field(default_factory=list)
     is_unanswerable: bool = False
+    question_type: str | None = None
 
     @model_validator(mode="after")
     def enforce_nfc(self) -> Combo1RAGEvalCase:
@@ -401,6 +403,7 @@ class Combo1RAGEvalSample(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sample_id: str
+    question_type: str | None = None
     route: str
     routing_reason: str
     faithfulness: float = Field(ge=0.0, le=1.0)
@@ -621,6 +624,7 @@ def evaluate_combo1_rag(
 
         sample = Combo1RAGEvalSample(
             sample_id=case.sample_id,
+            question_type=case.question_type,
             route=resp.route,
             routing_reason=resp.routing_reason,
             faithfulness=faith,
@@ -644,6 +648,7 @@ def evaluate_combo1_rag(
                 metrics={
                     "cascade_route": resp.route,
                     "routing_reason": resp.routing_reason,
+                    "question_type": case.question_type or "",
                     "faithfulness": faith,
                     "answer_relevancy": relevancy,
                     "context_precision": ctx_precision,
@@ -708,6 +713,7 @@ TINY_RAG_EVAL_CASES: tuple[Combo1RAGEvalCase, ...] = (
         reference_answer="7 ngày làm việc",
         expected_targets=["Điều 3"],
         is_unanswerable=False,
+        question_type="factoid",
     ),
     Combo1RAGEvalCase(
         sample_id="tiny_rag_02",
@@ -718,6 +724,7 @@ TINY_RAG_EVAL_CASES: tuple[Combo1RAGEvalCase, ...] = (
         reference_answer="8 năm học",
         expected_targets=["Điều 1"],
         is_unanswerable=False,
+        question_type="factoid",
     ),
     Combo1RAGEvalCase(
         sample_id="tiny_rag_03",
@@ -727,6 +734,7 @@ TINY_RAG_EVAL_CASES: tuple[Combo1RAGEvalCase, ...] = (
         ),
         expected_targets=["Điều 5"],
         is_unanswerable=False,
+        question_type="multi-hop",
     ),
     Combo1RAGEvalCase(
         sample_id="tiny_rag_04",
@@ -734,6 +742,7 @@ TINY_RAG_EVAL_CASES: tuple[Combo1RAGEvalCase, ...] = (
         reference_answer="Điểm A là 4,0; B+ là 3,5; B là 3,0",
         expected_targets=["Điều 4"],
         is_unanswerable=False,
+        question_type="multi-hop",
     ),
     Combo1RAGEvalCase(
         sample_id="tiny_rag_05",
@@ -741,6 +750,7 @@ TINY_RAG_EVAL_CASES: tuple[Combo1RAGEvalCase, ...] = (
         reference_answer="",
         expected_targets=[],
         is_unanswerable=True,
+        question_type="unanswerable",
     ),
 )
 
@@ -789,6 +799,40 @@ def format_combo1_rag_report_markdown(report: Combo1RAGEvalReport) -> str:
         lines.extend(["| Loại lỗi | Số mẫu |", "| :--- | ---: |"])
         for err_name, err_cnt in err_counter.most_common():
             lines.append(f"| `{err_name}` | {err_cnt} |")
+
+    by_type: dict[str, list[Combo1RAGEvalSample]] = {}
+    for sample in report.samples:
+        if sample.question_type:
+            by_type.setdefault(sample.question_type, []).append(sample)
+    if by_type:
+        lines.extend(
+            [
+                "",
+                "### 4. Phân rã Chất lượng theo Loại câu hỏi "
+                "(`factoid` / `multi-hop` / `unanswerable`)",
+                "",
+                "| Loại câu hỏi | Số mẫu | Faithfulness | Context Recall | Abstention Acc | "
+                "Hallucination | Phân bố Route (E/R/A) |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | :---: |",
+            ]
+        )
+        ordered_types = [t for t in ("factoid", "multi-hop", "unanswerable") if t in by_type] + [
+            t for t in sorted(by_type) if t not in {"factoid", "multi-hop", "unanswerable"}
+        ]
+        for qtype in ordered_types:
+            group = by_type[qtype]
+            m = len(group)
+            avg_f = sum(s.faithfulness for s in group) / m
+            avg_cr = sum(s.context_recall for s in group) / m
+            avg_abs = sum(1 for s in group if s.abstention_correct) / m
+            avg_hal = sum(1 for s in group if s.hallucination_flag) / m
+            c_e = sum(1 for s in group if s.route == "extractive")
+            c_r = sum(1 for s in group if s.route == "rag")
+            c_a = sum(1 for s in group if s.route == "abstain")
+            lines.append(
+                f"| `{qtype}` | {m} | {avg_f:.4f} | {avg_cr:.4f} | "
+                f"{avg_abs:.4f} | {avg_hal:.4f} | {c_e}/{c_r}/{c_a} |"
+            )
 
     if report.jsonl_log_path:
         lines.extend(["", f"- **JSONL Error Analysis Log**: `{report.jsonl_log_path}`"])
