@@ -536,6 +536,8 @@ def test_qlora_trl_signature_compat_and_notebooks_colab_hardening(
     ):
         nb_text = (project_root / "notebooks" / nb_name).read_text(encoding="utf-8")
         assert 'Path("qdrant_local")' not in nb_text
+        assert "resolve_runner_python" in nb_text
+        assert "PYTHONIOENCODING" in nb_text
         if nb_name in ("00_run_all_colab.ipynb", "03_build_vlsp_rag_eval_colab.ipynb"):
             assert "vn_qa_rag_api.log" in nb_text
             assert "with api_log_path.open" in nb_text
