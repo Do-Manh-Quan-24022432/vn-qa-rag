@@ -40,6 +40,8 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Gate 3 — Full Unit, Edge-Case & Rule Compliance Suite (Pytest)
+        env:
+          STRICT_CLEAN_NOTEBOOKS: "1"
         run: uv run pytest -v
 
       - name: Gate 4 — End-to-End FastAPI SSE Smoke Test

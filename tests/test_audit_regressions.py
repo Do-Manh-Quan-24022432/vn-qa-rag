@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import subprocess
 import unicodedata
 from pathlib import Path
 
@@ -185,6 +187,25 @@ def test_decimal_dot_not_split_and_schema_boundaries_enforce_nfc() -> None:
     assert is_nfc(ing_req.title) and is_nfc(ing_req.content)
 
 
+def _load_notebook_for_clean_check(project_root: Path, nb_name: str, disk_nb: dict) -> dict:
+    """CI/strict kiểm tra thẳng đĩa; cục bộ kiểm tra bản Git index tránh lỗi khi đang chạy."""
+    strict = os.environ.get("CI", "").lower() in {"1", "true"} or (
+        os.environ.get("STRICT_CLEAN_NOTEBOOKS", "").lower() in {"1", "true"}
+    )
+    if strict or not (project_root / ".git").exists():
+        return disk_nb
+    proc = subprocess.run(
+        ["git", "-C", str(project_root), "show", f":notebooks/{nb_name}"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return json.loads(proc.stdout)
+    return disk_nb
+
+
 def test_colab_notebooks_nbformat_45_schema_and_safety(
     configs_dir: Path,
     project_root: Path,
@@ -211,11 +232,18 @@ def test_colab_notebooks_nbformat_45_schema_and_safety(
 
         for cell in nb["cells"]:
             if cell["cell_type"] == "code":
-                assert cell.get("outputs") == [], f"Notebook {nb_name} còn outputs cũ chưa xóa"
-                assert cell.get("execution_count") is None, (
-                    f"Notebook {nb_name} còn execution_count cũ chưa reset"
-                )
                 ast.parse("".join(cell["source"]))
+
+        # Kiểm tra không có outputs / execution_count bẩn trong Git index (và trực tiếp trên CI)
+        committed_nb = _load_notebook_for_clean_check(project_root, nb_name, nb)
+        for cell in committed_nb["cells"]:
+            if cell["cell_type"] == "code":
+                assert cell.get("outputs") == [], (
+                    f"Notebook {nb_name} trong Git index/CI còn outputs cũ chưa xóa"
+                )
+                assert cell.get("execution_count") is None, (
+                    f"Notebook {nb_name} trong Git index/CI còn execution_count cũ chưa reset"
+                )
 
         joined = "\n".join("".join(cell["source"]) for cell in nb["cells"])
         assert "<your-username>" not in joined
