@@ -323,7 +323,15 @@ class HybridRetriever:
         if should_rerank and self.reranker is not None and rrf_cands:
             t_rr_start = time.perf_counter()
             passages = [
-                (cand.chunk_id, self._children[cand.chunk_id].text)
+                (
+                    cand.chunk_id,
+                    (
+                        f"{self._children[cand.chunk_id].metadata.section_path}\n"
+                        f"{self._children[cand.chunk_id].text}"
+                    )
+                    if self._children[cand.chunk_id].metadata.section_path
+                    else self._children[cand.chunk_id].text,
+                )
                 for cand in rrf_cands
                 if cand.chunk_id in self._children
             ]

@@ -159,8 +159,10 @@ class OpenAICompatibleLLMBackend:
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("Phản hồi LLM không chứa trường 'choices'.")
-        content = choices[0].get("message", {}).get("content", "")
-        return normalize_nfc(str(content).strip())
+        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        msg = first_choice.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else ""
+        return normalize_nfc(str(content or "").strip())
 
     def stream_generate(
         self,
@@ -184,11 +186,21 @@ class OpenAICompatibleLLMBackend:
                     if not stripped.startswith("data:"):
                         continue
                     raw_data = stripped[5:].strip()
-                    if raw_data == "[DONE]":
-                        break
-                    chunk = json.loads(raw_data)
-                    delta = (chunk.get("choices") or [{}])[0].get("delta", {})
-                    piece = delta.get("content")
+                    if not raw_data or raw_data == "[DONE]":
+                        if raw_data == "[DONE]":
+                            break
+                        continue
+                    try:
+                        chunk = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    choices = chunk.get("choices") or []
+                    if not choices or not isinstance(choices[0], dict):
+                        continue
+                    delta = choices[0].get("delta")
+                    piece = delta.get("content") if isinstance(delta, dict) else None
                     if piece:
                         yield normalize_nfc(str(piece))
 

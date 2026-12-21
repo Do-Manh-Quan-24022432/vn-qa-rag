@@ -76,7 +76,8 @@ class ExtractiveExample(BaseModel):
 
         for plausible in self.plausible_answers:
             plausible.text = normalize_nfc(plausible.text)
-            plausible.answer_start = remap_char_offset_to_nfc(raw_context, plausible.answer_start)
+            clamped_p = min(max(0, plausible.answer_start), len(raw_context))
+            plausible.answer_start = remap_char_offset_to_nfc(raw_context, clamped_p)
 
         return self
 
@@ -511,27 +512,27 @@ def _compute_window_labels(
     if not valid_tokens:
         return cls_index, cls_index
 
-    gold = example.answers[0]
-    gold_start = gold.answer_start
-    gold_end = gold.answer_end
-
     win_char_start = valid_tokens[0][1][0]
     win_char_end = valid_tokens[-1][1][1]
-    if gold_start < win_char_start or gold_end > win_char_end:
-        return cls_index, cls_index
 
-    start_tok: int | None = None
-    end_tok: int | None = None
-    for idx, (tok_start, tok_end) in valid_tokens:
-        if start_tok is None and tok_end > gold_start:
-            start_tok = idx
-        if tok_start < gold_end:
-            end_tok = idx
+    for gold in example.answers:
+        gold_start = gold.answer_start
+        gold_end = gold.answer_end
+        if gold_start < win_char_start or gold_end > win_char_end:
+            continue
 
-    if start_tok is None or end_tok is None or start_tok > end_tok:
-        return cls_index, cls_index
+        start_tok: int | None = None
+        end_tok: int | None = None
+        for idx, (tok_start, tok_end) in valid_tokens:
+            if start_tok is None and tok_end > gold_start:
+                start_tok = idx
+            if tok_start < gold_end:
+                end_tok = idx
 
-    return ctx_token_offset + start_tok, ctx_token_offset + end_tok
+        if start_tok is not None and end_tok is not None and start_tok <= end_tok:
+            return ctx_token_offset + start_tok, ctx_token_offset + end_tok
+
+    return cls_index, cls_index
 
 
 def load_viquad2_examples(

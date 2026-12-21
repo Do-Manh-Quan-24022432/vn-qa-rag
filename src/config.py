@@ -543,6 +543,9 @@ class EnvSettings(BaseSettings):
     )
 
     app_env: EnvironmentProfile | None = None
+    docstore_path: str | None = None
+    bm25_index_path: str | None = None
+    qdrant_local_path: str | None = None
     qdrant_mode: QdrantMode | None = None
     qdrant_url: str | None = None
     qdrant_api_key: SecretStr | None = None
@@ -646,11 +649,26 @@ def _apply_env_overrides(
     if server_updates:
         base = base.model_copy(update={"server": base.server.model_copy(update=server_updates)})
 
+    if env.docstore_path:
+        rag = rag.model_copy(
+            update={
+                "chunking": rag.chunking.model_copy(
+                    update={"docstore_sqlite_path": env.docstore_path}
+                )
+            }
+        )
+    if env.bm25_index_path:
+        rag = rag.model_copy(
+            update={"bm25": rag.bm25.model_copy(update={"index_path": env.bm25_index_path})}
+        )
+
     qdrant_updates: dict[str, Any] = {}
     if env.qdrant_mode is not None:
         qdrant_updates["mode"] = env.qdrant_mode
     if env.qdrant_url:
         qdrant_updates["url"] = env.qdrant_url
+    if env.qdrant_local_path:
+        qdrant_updates["local_path"] = env.qdrant_local_path
     if qdrant_updates:
         retrieval = retrieval.model_copy(
             update={"qdrant": retrieval.qdrant.model_copy(update=qdrant_updates)}

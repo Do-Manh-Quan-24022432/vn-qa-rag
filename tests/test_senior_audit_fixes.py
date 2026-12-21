@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
@@ -18,12 +19,30 @@ from app.service import QAService
 from app.ui import create_ui_app
 from src.config import load_config
 from src.evaluation.retrieval_eval import target_matches_haystack
-from src.extractive.dataset import ExtractiveFeature
+from src.extractive.dataset import (
+    AnswerSpan,
+    ExtractiveExample,
+    ExtractiveFeature,
+    WhitespaceSubwordTokenizer,
+    build_extractive_features,
+)
+from src.extractive.model import HFExtractiveModel
 from src.extractive.predictor import FeatureLogits, postprocess_extractive_predictions
 from src.extractive.trainer import resolve_eval_threshold
-from src.generation.llm_client import OpenAICompatibleAsyncLLMClient
+from src.generation.citation_verifier import (
+    compute_grounding_support,
+    normalize_vietnamese_number_token,
+)
+from src.generation.generator import OpenAICompatibleLLMBackend
+from src.generation.llm_client import ChatMessage, OpenAICompatibleAsyncLLMClient
+from src.generation.prompting import PromptBundle
 from src.generation.qlora_train import _build_sft_config_kwargs, _build_sft_trainer_kwargs
-from src.ingestion.hf_datasets import parse_vlsp_qa_row, vlsp_samples_to_retrieval_cases
+from src.ingestion.build_vlsp_index import build_vlsp_combo1_index
+from src.ingestion.hf_datasets import (
+    parse_vlsp_legal_corpus_row,
+    parse_vlsp_qa_row,
+    vlsp_samples_to_retrieval_cases,
+)
 from src.ingestion.parent_child_chunker import Combo1ChildChunk
 from src.ingestion.text_norm import create_word_segmenter
 from src.retrieval.bm25_retriever import BM25Retriever
@@ -523,3 +542,207 @@ def test_qlora_trl_signature_compat_and_notebooks_colab_hardening(
             assert "src_qdrant.resolve() != drive_qdrant.resolve()" in nb_text
         if nb_name in ("00_run_all_colab.ipynb", "02_train_qlora_colab.ipynb"):
             assert "assert HAS_GPU" in nb_text
+
+
+def test_pass3_seven_senior_review_fixes(
+    configs_dir: Path,
+    project_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+    seg = create_word_segmenter(cfg.base.nlp, project_root=project_root)
+
+    # 1. Chuẩn hóa số học tiếng Việt: 450.000 == 450000, 1.800.000 == 1800000, 3,60 == 3,6
+    assert normalize_vietnamese_number_token("450.000") == "450000"
+    assert normalize_vietnamese_number_token("1.800.000") == "1800000"
+    assert normalize_vietnamese_number_token("3,60") == "3,6"
+    assert normalize_vietnamese_number_token("3.60") == "3,6"
+    assert normalize_vietnamese_number_token("0.125") == "0,125"
+    assert normalize_vietnamese_number_token("1.250,50") == "1250,5"
+    assert normalize_vietnamese_number_token("120,0%") == "120%"
+
+    src_money = [
+        "Lệ phí nội trú là 450.000 đồng/tháng; mức trần 1.800.000 đồng; điểm TB từ 3,60 trở lên."
+    ]
+    sup_ok, bad_ok = compute_grounding_support(
+        "Lệ phí nội trú là 450000 đồng, mức trần 1800000 đồng và điểm TB từ 3,6 trở lên [1].",
+        src_money,
+        segmenter=seg,
+    )
+    assert bad_ok == []
+    assert sup_ok >= 0.7
+
+    _, bad_fake = compute_grounding_support(
+        "Lệ phí nội trú là 950.000 đồng [1].",
+        src_money,
+        segmenter=seg,
+    )
+    assert bad_fake == ["950000"]
+
+    # 2 & 3. build_vlsp_combo1_index lưu đủ bảng `documents` + Reranker nhận đủ `hierarchy_path`
+    vlsp_doc = parse_vlsp_legal_corpus_row(
+        {
+            "metadata": {"Id": 101, "DocIdentity": "61/2024/QH15", "DocName": "Luật BHXH 2024"},
+            "chunks": [
+                {
+                    "chương": "Chương IV",
+                    "điều": "Điều 64",
+                    "nội dung": (
+                        "1. Người lao động đóng bảo hiểm xã hội đủ 15 năm được hưởng lương hưu."
+                    ),
+                }
+            ],
+        },
+        repo_id=cfg.base.datasets.legal_corpus.hf_repo_id,
+    )
+    assert vlsp_doc is not None
+
+    vlsp_db = tmp_path / "vlsp_demo" / "docstore.db"
+    vlsp_bm25 = tmp_path / "vlsp_demo" / "bm25_index.json"
+    vlsp_jsonl = tmp_path / "vlsp_demo" / "vlsp_docs.jsonl"
+    seen_rerank_passages: list[str] = []
+
+    class _SpyReranker:
+        def rerank(self, query: str, passages: Any, *, top_k: int) -> list[tuple[str, float]]:
+            for _, p_text in passages:
+                seen_rerank_passages.append(p_text)
+            return [(pid, 0.88 if "Điều 64" in p_text else 0.05) for pid, p_text in passages][
+                :top_k
+            ]
+
+    retriever, _ = build_vlsp_combo1_index(
+        cfg,
+        [vlsp_doc],
+        docstore_path=vlsp_db,
+        bm25_index_path=vlsp_bm25,
+        export_jsonl_path=vlsp_jsonl,
+        reranker=_SpyReranker(),
+    )
+    try:
+        ret_out = retriever.retrieve("Điều 64 quy định đóng bao nhiêu năm?", mode="hybrid_rerank")
+        assert ret_out.early_abstention_triggered is False
+        assert any("Điều 64" in p for p in seen_rerank_passages)
+        assert len(ret_out.parents) == 1
+    finally:
+        retriever.docstore.close()
+
+    # Khởi tạo QAService qua biến môi trường DOCSTORE_PATH & BM25_INDEX_PATH như trên Colab Demo
+    monkeypatch.setenv("DOCSTORE_PATH", str(vlsp_db))
+    monkeypatch.setenv("BM25_INDEX_PATH", str(vlsp_bm25))
+    cfg_hydrated = load_config(configs_dir, project_root=project_root, use_env_overrides=True)
+    svc_vlsp = QAService(cfg_hydrated, load_default_tiny_doc=False)
+    try:
+        hydrated_docs = svc_vlsp.list_documents()
+        assert [d.doc_id for d in hydrated_docs] == ["vlsp_61_2024_QH15"]
+        ans_vlsp = svc_vlsp.answer("Theo Điều 64 người lao động đóng bảo hiểm bao nhiêu năm?")
+        assert ans_vlsp.is_abstained is False
+        assert "15 năm" in ans_vlsp.answer
+    finally:
+        svc_vlsp.close()
+
+    # 4. LLM Client an toàn với `delta: null`, `choices: []`, heartbeat rỗng & `content: null`
+    sse_frames = (
+        "data:\n\n"
+        'data: {"choices": [{"delta": {"content": "Đủ 15 "}}]}\n\n'
+        'data: {"choices": [{"delta": {"content": "năm [1]."}}]}\n\n'
+        'data: {"choices": [{"delta": null, "finish_reason": "stop"}]}\n\n'
+        'data: {"choices": [], "usage": {"total_tokens": 12}}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def _async_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse_frames.encode("utf-8"),
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": None}}]},
+        )
+
+    async def _exercise_async_llm() -> tuple[str, str]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_async_handler)) as hc:
+            client = OpenAICompatibleAsyncLLMClient(
+                base_url="http://mock-llm/v1",
+                http_client=hc,
+            )
+            msgs = [
+                ChatMessage(role="system", content="Trợ lý"),
+                ChatMessage(role="user", content="Câu hỏi?"),
+            ]
+            streamed = "".join(
+                [tok async for tok in client.astream(msgs, cfg.generation.generator)]
+            )
+            null_comp = await client.acomplete(msgs, cfg.generation.generator)
+            return streamed, null_comp
+
+    streamed_out, null_comp_out = asyncio.run(_exercise_async_llm())
+    assert streamed_out == "Đủ 15 năm [1]."
+    assert null_comp_out == ""
+
+    with httpx.Client(transport=httpx.MockTransport(_async_handler)) as sync_hc:
+        sync_backend = OpenAICompatibleLLMBackend(
+            base_url="http://mock-llm/v1",
+            http_client=sync_hc,
+        )
+        bundle = PromptBundle(
+            question="Câu hỏi?",
+            system_prompt="Sys",
+            user_prompt="User",
+            full_prompt="Sys\nUser",
+            contexts=[],
+        )
+        assert "".join(sync_backend.stream_generate(bundle, cfg.generation.generator)) == (
+            "Đủ 15 năm [1]."
+        )
+        assert sync_backend.generate(bundle, cfg.generation.generator) == ""
+
+    # 5. _compute_window_labels dùng được đáp án thứ cấp answers[1] khi answers[0] nằm ở cửa sổ sau
+    repeated_ctx = (
+        "Mức đóng đủ 15 năm được hưởng chế độ. "
+        + ("Nội dung quy định chuyển tiếp bổ sung kéo dài đoạn văn. " * 6)
+        + "Người lao động đủ 15 năm tham gia được tính lương hưu."
+    )
+    first_pos = repeated_ctx.index("15 năm")
+    second_pos = repeated_ctx.rindex("15 năm")
+    multi_ans_ex = ExtractiveExample(
+        id="multi-win-01",
+        context=repeated_ctx,
+        question="Đóng bao nhiêu năm được hưởng lương hưu?",
+        answers=[
+            AnswerSpan(text="15 năm", answer_start=second_pos),
+            AnswerSpan(text="15 năm", answer_start=first_pos),
+        ],
+        is_impossible=False,
+        plausible_answers=[AnswerSpan(text="15 năm", answer_start=99999)],
+    )
+    small_model_cfg = cfg.extractive.model.model_copy(
+        update={
+            "max_length": 40,
+            "doc_stride": 10,
+            "max_query_length": 12,
+            "use_word_segmentation": False,
+        }
+    )
+    feats = build_extractive_features(
+        [multi_ans_ex],
+        WhitespaceSubwordTokenizer(),
+        small_model_cfg,
+        is_training=True,
+    )
+    assert len(feats) >= 2
+    # Cửa sổ 0 chứa answers[1] (first_pos) nên phải được gán nhãn span dương thay vì CLS (0, 0)
+    assert feats[0].start_position is not None and feats[0].start_position > 0
+    assert feats[0].end_position is not None and feats[0].end_position >= feats[0].start_position
+
+    # 6 & 7. Kiểm chứng HFExtractiveModel.predict_logits bọc autocast và app.js an toàn
+    pred_src = inspect.getsource(HFExtractiveModel.predict_logits)
+    assert "torch.amp.autocast" in pred_src
+
+    app_js = (project_root / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "Array.isArray(docs)" in app_js
+    assert "submitIngestBtn.disabled = true" in app_js

@@ -450,7 +450,10 @@ class Combo1HybridRetriever:
         if stage1.mode == "hybrid_rerank" and self.rag_cfg.reranker.enabled and stage_hits:
             t_rr = time.perf_counter()
             hit_by_id = {h.chunk_id: h for h in stage_hits}
-            passages = [(h.chunk_id, h.text) for h in stage_hits]
+            passages = [
+                (h.chunk_id, f"{h.hierarchy_path}\n{h.text}" if h.hierarchy_path else h.text)
+                for h in stage_hits
+            ]
             reranked_pairs = self.reranker.rerank(stage1.query, passages, top_k=len(passages))
             rerank_ms = round((time.perf_counter() - t_rr) * 1000.0, 3)
 

@@ -12,6 +12,7 @@ from src.config import GeneratorConfig, SpanGroundingConfig
 from src.generation.citation_verifier import (
     compute_grounding_support,
     extract_citation_ids,
+    extract_normalized_numbers,
     is_abstention_answer,
     strip_inline_citations,
 )
@@ -27,7 +28,6 @@ from src.retrieval.hybrid_retriever import ExpandedParentResult
 GroundingMethod = Literal["extractive_qa", "vietnamese_sentence_match", "parent_fallback"]
 
 _CLAIM_SENTENCE_RE = re.compile(r"(?:[^\n.]|\.(?=\d))+(?:\.|$)")
-_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)?%?")
 _TABLE_SEP_RE = re.compile(r"^\|[\s:|-]+\|$")
 
 
@@ -164,10 +164,6 @@ def _iter_source_candidate_spans(raw_text: str) -> list[tuple[int, int, str]]:
     return candidates
 
 
-def _normalize_num(num: str) -> str:
-    return num.replace(".", ",").strip()
-
-
 class SpanGrounder:
     """Ánh xạ trích dẫn `[n]` từ câu trả lời LLM về `(start_char, end_char)` trên Parent Chunk."""
 
@@ -202,7 +198,7 @@ class SpanGrounder:
             )
             if len(t) >= 2 or t.isdigit()
         }
-        claim_nums = {_normalize_num(n) for n in _NUMBER_RE.findall(query_or_claim)}
+        claim_nums = set(extract_normalized_numbers(query_or_claim))
 
         best: tuple[float, int, int] = (
             -1.0,
@@ -218,7 +214,7 @@ class SpanGrounder:
             )
 
             if claim_nums:
-                snip_nums = {_normalize_num(n) for n in _NUMBER_RE.findall(snippet)}
+                snip_nums = set(extract_normalized_numbers(snippet))
                 num_cov = len(claim_nums & snip_nums) / len(claim_nums)
                 score = 0.6 * token_cov + 0.4 * num_cov
             else:

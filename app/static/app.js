@@ -75,19 +75,30 @@ async function fetchHealth() {
 }
 
 async function fetchDocuments(selectDocId = null) {
-  const res = await fetch("/api/documents");
-  const docs = await res.json();
-  docSelect.innerHTML = "";
-  for (const d of docs) {
-    const opt = document.createElement("option");
-    opt.value = d.doc_id;
-    opt.textContent = `${d.title} (${d.doc_id})`;
-    docSelect.appendChild(opt);
-  }
-  const targetId = selectDocId || (docs[0] ? docs[0].doc_id : null);
-  if (targetId) {
-    docSelect.value = targetId;
-    await loadDocument(targetId, true);
+  try {
+    const res = await fetch("/api/documents");
+    const docs = await res.json().catch(() => null);
+    if (!res.ok || !Array.isArray(docs)) {
+      const detail = docs && typeof docs.detail === "string" ? docs.detail : `HTTP ${res.status}`;
+      throw new Error(detail);
+    }
+    docSelect.innerHTML = "";
+    for (const d of docs) {
+      const opt = document.createElement("option");
+      opt.value = d.doc_id;
+      opt.textContent = `${d.title} (${d.doc_id})`;
+      docSelect.appendChild(opt);
+    }
+    const targetId = selectDocId || (docs[0] ? docs[0].doc_id : null);
+    if (targetId) {
+      docSelect.value = targetId;
+      await loadDocument(targetId, true);
+    } else {
+      docViewer.textContent = "Chưa có tài liệu nào được lập chỉ mục.";
+    }
+  } catch (err) {
+    docViewer.textContent = `Không tải được danh sách tài liệu: ${err.message}`;
+    showToast(`Không tải được danh sách tài liệu: ${err.message}`, true);
   }
 }
 
@@ -420,7 +431,12 @@ async function askStreaming(question) {
         }
       }
       if (!dataLines.length) return;
-      const payload = JSON.parse(dataLines.join("\n"));
+      let payload;
+      try {
+        payload = JSON.parse(dataLines.join("\n"));
+      } catch {
+        return;
+      }
 
       if (eventName === "status") {
         if (payload.route) {
@@ -574,26 +590,34 @@ cancelIngestBtn.addEventListener("click", () => ingestModal.close());
 
 ingestForm.addEventListener("submit", async (e) => {
   e.preventDefault();
-  const payload = {
-    doc_id: document.getElementById("ingest-doc-id").value.trim(),
-    title: document.getElementById("ingest-title").value.trim(),
-    content: document.getElementById("ingest-content").value,
-  };
-  const res = await fetch("/api/documents/ingest", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (res.ok) {
-    const created = await res.json();
-    ingestModal.close();
-    ingestForm.reset();
-    showToast(`Đã lập chỉ mục tài liệu "${created.title}".`);
-    await fetchHealth();
-    await fetchDocuments(created.doc_id);
-  } else {
-    const err = await res.json().catch(() => ({}));
-    showToast(`Lỗi lập chỉ mục: ${err.detail || res.status}`, true);
+  const submitIngestBtn = ingestForm.querySelector('button[type="submit"]');
+  if (submitIngestBtn) submitIngestBtn.disabled = true;
+  try {
+    const payload = {
+      doc_id: document.getElementById("ingest-doc-id").value.trim(),
+      title: document.getElementById("ingest-title").value.trim(),
+      content: document.getElementById("ingest-content").value,
+    };
+    const res = await fetch("/api/documents/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const created = await res.json();
+      ingestModal.close();
+      ingestForm.reset();
+      showToast(`Đã lập chỉ mục tài liệu "${created.title}".`);
+      await fetchHealth();
+      await fetchDocuments(created.doc_id);
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showToast(`Lỗi lập chỉ mục: ${err.detail || res.status}`, true);
+    }
+  } catch (err) {
+    showToast(`Lỗi kết nối khi lập chỉ mục: ${err.message}`, true);
+  } finally {
+    if (submitIngestBtn) submitIngestBtn.disabled = false;
   }
 });
 

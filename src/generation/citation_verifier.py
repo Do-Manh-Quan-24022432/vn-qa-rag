@@ -17,7 +17,9 @@ from src.ingestion.text_utils import (
 from src.retrieval.hybrid import RetrievedParent
 
 _CITATION_GROUP_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
-_NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)?%?")
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*%?")
+_THOUSAND_DOT_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
+_THOUSAND_COMMA_MULTI_RE = re.compile(r"^[1-9]\d{0,2}(?:,\d{3}){2,}$")
 _ABSTENTION_HINTS = (
     "không đủ thông tin",
     "không có thông tin",
@@ -122,8 +124,45 @@ def is_abstention_answer(answer: str, abstention_message: str) -> bool:
     return any(hint in ans_norm for hint in _ABSTENTION_HINTS)
 
 
-def _normalize_number_token(token: str) -> str:
-    return token.replace(".", ",").strip()
+def normalize_vietnamese_number_token(token: str) -> str:
+    """Chuẩn hóa số tiếng Việt/Anh về dạng chuẩn (`450.000` -> `450000`, `3,60` -> `3,6`)."""
+    raw = token.strip()
+    if not raw:
+        return ""
+    suffix = "%" if raw.endswith("%") else ""
+    core = raw[:-1] if suffix else raw
+
+    if "." in core and "," in core:
+        if core.rfind(",") > core.rfind("."):
+            core = core.replace(".", "")
+        else:
+            core = core.replace(",", "").replace(".", ",")
+    elif _THOUSAND_DOT_RE.fullmatch(core):
+        core = core.replace(".", "")
+    elif _THOUSAND_COMMA_MULTI_RE.fullmatch(core):
+        core = core.replace(",", "")
+    elif core.count(".") == 1:
+        core = core.replace(".", ",")
+
+    if core.count(",") == 1:
+        int_part, frac_part = core.split(",", 1)
+        if int_part.isdigit():
+            int_part = str(int(int_part))
+        frac_trimmed = frac_part.rstrip("0")
+        core = f"{int_part},{frac_trimmed}" if frac_trimmed else int_part
+    elif core.isdigit():
+        core = str(int(core))
+
+    return f"{core}{suffix}"
+
+
+def extract_normalized_numbers(text: str) -> list[str]:
+    """Trích xuất mọi con số trong văn bản và chuẩn hóa về biểu diễn số học thống nhất."""
+    return [
+        norm
+        for raw in _NUMBER_TOKEN_RE.findall(text)
+        if (norm := normalize_vietnamese_number_token(raw))
+    ]
 
 
 def compute_grounding_support(
@@ -152,8 +191,8 @@ def compute_grounding_support(
     )
     token_overlap = sum(1 for t in ans_tokens if t in src_tokens) / len(ans_tokens)
 
-    ans_numbers = [_normalize_number_token(n) for n in _NUMBER_TOKEN_RE.findall(clean_answer)]
-    src_numbers = {_normalize_number_token(n) for n in _NUMBER_TOKEN_RE.findall(combined_source)}
+    ans_numbers = extract_normalized_numbers(clean_answer)
+    src_numbers = set(extract_normalized_numbers(combined_source))
     unsupported_numbers = [n for n in dict.fromkeys(ans_numbers) if n not in src_numbers]
 
     # Phạt mạnh nếu câu trả lời bịa đặt con số không tồn tại trong nguồn trích dẫn

@@ -92,7 +92,8 @@ def build_vlsp_combo1_index(
         for doc in docs:
             num_docs += 1
             export_fh.write(json.dumps(doc.model_dump(mode="json"), ensure_ascii=False) + "\n")
-            chunked = chunker.chunk(doc, persist_parents=True)
+            chunked = chunker.chunk(doc, persist_parents=False)
+            docstore.replace_document(doc, chunked.parents)
             num_parents += len(chunked.parents)
             pending_children.extend(chunked.children)
             all_children_for_bm25.extend(chunked.children)

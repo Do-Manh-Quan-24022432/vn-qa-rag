@@ -190,8 +190,10 @@ class OpenAICompatibleAsyncLLMClient:
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError("Phản hồi OpenAI-compatible LLM không chứa trường 'choices'.")
-        content = choices[0].get("message", {}).get("content", "")
-        return normalize_nfc(str(content).strip())
+        first_choice = choices[0] if isinstance(choices[0], Mapping) else {}
+        msg = first_choice.get("message")
+        content = msg.get("content") if isinstance(msg, Mapping) else ""
+        return normalize_nfc(str(content or "").strip())
 
     async def astream(
         self,
@@ -228,8 +230,13 @@ class OpenAICompatibleAsyncLLMClient:
                             chunk = json.loads(raw_data)
                         except json.JSONDecodeError:
                             continue
-                        delta = (chunk.get("choices") or [{}])[0].get("delta", {})
-                        piece = delta.get("content")
+                        if not isinstance(chunk, Mapping):
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices or not isinstance(choices[0], Mapping):
+                            continue
+                        delta = choices[0].get("delta")
+                        piece = delta.get("content") if isinstance(delta, Mapping) else None
                         if piece:
                             yielded_any = True
                             yield normalize_nfc(str(piece))

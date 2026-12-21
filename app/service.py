@@ -44,6 +44,7 @@ from src.ingestion.parent_child_chunker import (
 )
 from src.ingestion.text_norm import WordSegmenter, create_word_segmenter, normalize_nfc
 from src.observability.tracing import FeedbackRecord, ObservabilityTracer
+from src.retrieval.bm25_retriever import BM25Retriever
 from src.retrieval.hybrid_retriever import (
     BGEReranker,
     Combo1HybridRetriever,
@@ -264,6 +265,7 @@ class QAService:
         self._write_lock = threading.RLock()
         self.segmenter = create_word_segmenter(cfg.base.nlp, project_root=cfg.project_root)
 
+        self._using_default_docstore = docstore_path is None
         resolved_docstore_path = (
             Path(docstore_path)
             if docstore_path is not None
@@ -335,7 +337,24 @@ class QAService:
                 self._chunked[doc.doc_id] = chunked
                 all_children.extend(chunked.children)
             if all_children:
-                self.retriever.bm25.fit(all_children)
+                bm25_loaded = False
+                if self._using_default_docstore:
+                    bm25_path = self.cfg.resolve_path(self.cfg.rag.bm25.index_path)
+                    if bm25_path.is_file():
+                        try:
+                            cached_bm25 = BM25Retriever.load(
+                                bm25_path,
+                                self.cfg.rag.bm25,
+                                self.cfg.base.nlp,
+                                segmenter=self.segmenter,
+                            )
+                            if cached_bm25.size == len(all_children):
+                                self.retriever.bm25 = cached_bm25
+                                bm25_loaded = True
+                        except Exception:
+                            bm25_loaded = False
+                if not bm25_loaded:
+                    self.retriever.bm25.fit(all_children)
                 if self.retriever.dense.store.count() < len(all_children):
                     self.retriever.dense.index_children(all_children)
 
@@ -382,8 +401,9 @@ class QAService:
         self,
         embedder: DenseEmbedderProtocol,
     ) -> ChildVectorStoreProtocol:
+        has_qdrant_pkg = importlib.util.find_spec("qdrant_client") is not None
         if self.cfg.rag.qdrant.mode == "server":
-            if importlib.util.find_spec("qdrant_client") is None:
+            if not has_qdrant_pkg:
                 return InMemoryQdrantChildStore(distance=self.cfg.rag.qdrant.distance)
             api_key = (
                 self.cfg.env.qdrant_api_key.get_secret_value()
@@ -396,6 +416,19 @@ class QAService:
                 api_key=api_key,
                 project_root=self.cfg.project_root,
             )
+        if self.cfg.rag.qdrant.mode == "local" and self._using_default_docstore and has_qdrant_pkg:
+            local_dir = self.cfg.resolve_path(self.cfg.rag.qdrant.local_path)
+            if (local_dir / "meta.json").is_file():
+                q_store = QdrantChildStore(
+                    self.cfg.rag.qdrant,
+                    embedding_dim=embedder.embedding_dim,
+                    project_root=self.cfg.project_root,
+                )
+                try:
+                    q_store.ensure_collection()
+                    return q_store
+                except Exception:
+                    q_store.close(force=True)
         return InMemoryQdrantChildStore(distance=self.cfg.rag.qdrant.distance)
 
     def _resolve_default_llm_client(self) -> AsyncLLMClientProtocol:

@@ -328,7 +328,15 @@ class HFExtractiveModel:
         effective_bs = batch_size if batch_size is not None else self.eval_batch_size
         results: list[FeatureLogits] = []
 
-        with torch.no_grad():
+        amp_dtype = (
+            torch.bfloat16 if self.use_bf16 else (torch.float16 if self.use_fp16 else torch.float32)
+        )
+        use_amp = self.use_fp16 or self.use_bf16
+
+        with (
+            torch.no_grad(),
+            torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp),
+        ):
             for start in range(0, len(features), effective_bs):
                 chunk = features[start : start + effective_bs]
                 inputs = self._collate(chunk, include_labels=False)
