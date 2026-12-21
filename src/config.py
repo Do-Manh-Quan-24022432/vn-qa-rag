@@ -543,6 +543,8 @@ class EnvSettings(BaseSettings):
     )
 
     app_env: EnvironmentProfile | None = None
+    extractive_checkpoint: str | None = None
+    extractive_device: str | None = None
     docstore_path: str | None = None
     bm25_index_path: str | None = None
     qdrant_local_path: str | None = None

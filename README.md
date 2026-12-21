@@ -53,8 +53,13 @@ uv run pytest -v
 uv run ruff check .
 uv run ruff format --check .
 
-# 3. Khởi chạy FastAPI + Web UI Demo (mặc định nạp sẵn data/tiny/quy_che_dao_tao_mau.md)
+# 3. Khởi chạy FastAPI + Web UI Demo (mặc định nạp sẵn data/tiny/quy_che_dao_tao_mau.md;
+#    nếu đặt EXTRACTIVE_CHECKPOINT=<thư_mục_phobert_đã_train> sẽ tự nạp PhoBERT + threshold.json)
 uv run uvicorn app.api:app --reload
+
+# 4. Chạy CLI đánh giá nhanh Milestone 3 (Retrieval 4 cấu hình) & Milestone 4 (RAG / Hallucination)
+uv run python -m src.evaluation.retrieval_eval --tiny-smoke
+uv run python -m src.evaluation.rag_eval --source tiny
 ```
 
 Mở trình duyệt tại `http://127.0.0.1:8000` (hoặc chạy riêng dịch vụ UI qua `uv run python -m app.ui` trên cổng `8501`) để:
@@ -90,5 +95,5 @@ Mọi notebook đều tích hợp sẵn bảng chọn tham số `#@param`, cơ c
 
 0. **Chạy trọn bộ 1 chạm (`notebooks/00_run_all_colab.ipynb`)**: Chỉ việc mở trên Colab GPU → tích chọn bước muốn chạy ở Cell 1 → nhấn `Runtime → Run all` để chạy lần lượt Cổng chất lượng (`pytest` + `ruff` + `smoke_test.sh`), Milestone 2–4 và mở thẳng Web UI Demo Highlight Trích dẫn ngay trên Colab.
 1. **Milestone 2 — Extractive QA (`notebooks/01_train_extractive_colab.ipynb`)**: Overfit-1-Batch → huấn luyện `taidng/UIT-ViQuAD2.0` (`python -m src.extractive.trainer --mode train --use-hf-dataset --device cuda`) → chấm tập `test` và lưu checkpoint + `threshold.json` + JSONL logs về Google Drive.
-2. **Milestone 3 & 5 — Indexing & Retrieval Benchmark (`notebooks/03_build_vlsp_rag_eval_colab.ipynb`)**: Tải `longstnguyen/vlsp2025-legal-corpus` + `vlsp2025-qa-non-reasoning` → tạo SQLite `docstore.db`, BM25 index, Qdrant `BAAI/bge-m3`, `vlsp_legal_docs.jsonl`, bảng Markdown so sánh 4 cấu hình và tùy chọn mở ngay Web UI Demo.
+2. **Milestone 3–5 — Indexing, Retrieval Benchmark & RAG Eval (`notebooks/03_build_vlsp_rag_eval_colab.ipynb`)**: Tải `longstnguyen/vlsp2025-legal-corpus` + `vlsp2025-qa-non-reasoning` → tạo SQLite `docstore.db`, BM25 index, Qdrant `BAAI/bge-m3`, `vlsp_legal_docs.jsonl`, chạy benchmark Retrieval 4 cấu hình + chấm Milestone 4 (`python -m src.evaluation.rag_eval --source vlsp_qa_hf`), hiển thị bảng Markdown và tùy chọn mở ngay Web UI Demo (tự động nạp `EXTRACTIVE_CHECKPOINT` nếu đã train ở M2).
 3. **Milestone 4 — QLoRA 4-bit (`notebooks/02_train_qlora_colab.ipynb`)**: Xem trước SFT ChatML NFC → Overfit-1-Batch → huấn luyện `python -m src.generation.qlora_train --mode train --dataset-source vlsp_qa_hf` và lưu LoRA adapter về Google Drive.

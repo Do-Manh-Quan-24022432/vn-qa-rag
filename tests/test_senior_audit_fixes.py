@@ -18,7 +18,7 @@ from app.api import create_app
 from app.service import QAService
 from app.ui import create_ui_app
 from src.config import load_config
-from src.evaluation import retrieval_eval
+from src.evaluation import rag_eval, retrieval_eval
 from src.evaluation.retrieval_eval import target_matches_haystack
 from src.extractive import trainer
 from src.extractive.dataset import (
@@ -39,6 +39,11 @@ from src.generation.generator import OpenAICompatibleLLMBackend
 from src.generation.llm_client import ChatMessage, OpenAICompatibleAsyncLLMClient
 from src.generation.prompting import PromptBundle
 from src.generation.qlora_train import _build_sft_config_kwargs, _build_sft_trainer_kwargs
+from src.generation.router import (
+    HFCheckpointExtractiveReader,
+    SmokeHeuristicExtractiveReader,
+    resolve_default_extractive_reader,
+)
 from src.ingestion.build_vlsp_index import build_vlsp_combo1_index
 from src.ingestion.chunker import ChildChunk, chunk_document
 from src.ingestion.hf_datasets import (
@@ -883,3 +888,237 @@ def test_pass4_trainer_fallback_tiny_benchmark_chunker_caption_and_dense_lock(
     qv_owned._client = _OwnedQClient()
     qv_owned.close()
     assert closed_counts["owned"] == 1
+
+
+def test_pass5_extractive_checkpoint_autoload_and_rag_eval_cli(
+    configs_dir: Path,
+    project_root: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+    seg = create_word_segmenter(cfg.base.nlp, project_root=project_root)
+
+    # 1. HFCheckpointExtractiveReader: tự đọc threshold.json, lazy-load an toàn luồng & trích span
+    ckpt_dir = tmp_path / "phobert_ckpt"
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "config.json").write_text('{"model_type": "roberta"}', encoding="utf-8")
+    (ckpt_dir / "threshold.json").write_text(
+        json.dumps({"best_threshold": 0.75}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    load_calls = {"count": 0}
+
+    class _FakeSpanModel:
+        def __init__(self, target_token: str, *, null_bias: float = -3.0) -> None:
+            self._target = target_token
+            self._null_bias = null_bias
+
+        def predict_logits(self, features: list[ExtractiveFeature]) -> list[FeatureLogits]:
+            outs: list[FeatureLogits] = []
+            for feat in features:
+                n = len(feat.input_ids)
+                s_logits = [-5.0] * n
+                e_logits = [-5.0] * n
+                s_logits[feat.cls_index] = self._null_bias
+                e_logits[feat.cls_index] = self._null_bias
+                for idx, off in enumerate(feat.offset_mapping):
+                    if off is None:
+                        continue
+                    piece = feat.context_text[off[0] : off[1]]
+                    if self._target in piece:
+                        s_logits[idx] = 4.0
+                        e_logits[idx] = 4.0
+                        break
+                outs.append(
+                    FeatureLogits(
+                        start_logits=s_logits,
+                        end_logits=e_logits,
+                    )
+                )
+            return outs
+
+    def _loader(
+        _cfg: Any,
+        _path: str,
+        _dev: str | None,
+    ) -> tuple[_FakeSpanModel, WhitespaceSubwordTokenizer]:
+        load_calls["count"] += 1
+        return _FakeSpanModel("15"), WhitespaceSubwordTokenizer()
+
+    reader = HFCheckpointExtractiveReader(
+        ckpt_dir,
+        cfg,
+        segmenter=seg,
+        device="cpu",
+        loader_fn=_loader,
+    )
+    assert reader.no_answer_threshold == 0.75
+    assert reader.threshold_source == "checkpoint_threshold_json"
+    assert load_calls["count"] == 0
+
+    ctx = "Sinh viên phải hoàn thành tối thiểu 15 tín chỉ trong học kỳ chính."
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        preds = list(
+            pool.map(
+                lambda i: reader.extract("Tối thiểu bao nhiêu tín chỉ?", ctx, example_id=f"ex_{i}"),
+                range(8),
+            )
+        )
+    assert load_calls["count"] == 1
+    for pred in preds:
+        assert pred.is_unanswerable is False
+        assert pred.char_start is not None and pred.char_end is not None
+        assert ctx[pred.char_start : pred.char_end] == "15"
+
+    # Khi score_diff > best_threshold (0.75) -> dự đoán No-Answer
+    no_ans_reader = HFCheckpointExtractiveReader(
+        ckpt_dir,
+        cfg,
+        segmenter=seg,
+        loader_fn=lambda _c, _p, _d: (
+            _FakeSpanModel("không_tồn_tại", null_bias=5.0),
+            WhitespaceSubwordTokenizer(),
+        ),
+    )
+    no_pred = no_ans_reader.extract("Thủ đô nước Pháp là gì?", ctx, example_id="no_ans_1")
+    assert no_pred.is_unanswerable is True
+    assert no_pred.answer == ""
+
+    # 2. QAService đọc EXTRACTIVE_CHECKPOINT từ env & báo cáo qua /health (fallback khi trống)
+    monkeypatch.setenv("APP_ENV", "local_demo")
+    monkeypatch.setenv("EXTRACTIVE_CHECKPOINT", str(ckpt_dir))
+    monkeypatch.setenv("EXTRACTIVE_DEVICE", "cpu")
+    cfg_ckpt = load_config(configs_dir, project_root=project_root, use_env_overrides=True)
+    assert cfg_ckpt.env.extractive_checkpoint == str(ckpt_dir)
+    assert cfg_ckpt.env.extractive_device == "cpu"
+
+    # Giả lập môi trường đã cài torch & transformers
+    import importlib.util as _imp_util
+
+    orig_find_spec = _imp_util.find_spec
+    monkeypatch.setattr(
+        _imp_util,
+        "find_spec",
+        lambda name, *a, **kw: (
+            object() if name in {"torch", "transformers"} else orig_find_spec(name, *a, **kw)
+        ),
+    )
+    svc_ckpt = QAService(
+        cfg_ckpt,
+        docstore_path=tmp_path / "ckpt_demo.db",
+        load_default_tiny_doc=False,
+    )
+    try:
+        assert isinstance(svc_ckpt.extractive_reader, HFCheckpointExtractiveReader)
+        health = svc_ckpt.health_info()
+        assert health["models"]["extractive_backend"] == "HFCheckpointExtractiveReader"
+        assert health["models"]["extractive_checkpoint"] == str(ckpt_dir)
+        assert health["models"]["extractive_threshold"] == 0.75
+    finally:
+        svc_ckpt.close()
+
+    # Thư mục checkpoint rỗng (chưa train) -> fallback an toàn về SmokeHeuristicExtractiveReader
+    empty_ckpt = tmp_path / "empty_ckpt"
+    empty_ckpt.mkdir()
+    fallback_reader = resolve_default_extractive_reader(
+        cfg_ckpt, segmenter=seg, checkpoint_path=empty_ckpt
+    )
+    assert isinstance(fallback_reader, SmokeHeuristicExtractiveReader)
+    monkeypatch.setattr(_imp_util, "find_spec", orig_find_spec)
+
+    # 3. CLI `python -m src.evaluation.rag_eval --source tiny` xuất Markdown + JSONL đủ 3 nhánh
+    m4_tiny_dir = tmp_path / "m4_tiny_eval"
+    rc_m4 = rag_eval.main(
+        [
+            "--config-dir",
+            str(configs_dir),
+            "--source",
+            "tiny",
+            "--output-dir",
+            str(m4_tiny_dir),
+        ]
+    )
+    assert rc_m4 == 0
+    m4_out = capsys.readouterr().out
+    for expected_label in (
+        "Faithfulness",
+        "Abstention Accuracy",
+        "Hallucination Rate",
+        "`extractive`",
+        "`rag`",
+        "`abstain`",
+    ):
+        assert expected_label in m4_out
+    md_files = list(m4_tiny_dir.glob("rag_combo1_*.md"))
+    jsonl_files = list(m4_tiny_dir.glob("rag_combo1_*.jsonl"))
+    assert len(md_files) == 1 and len(jsonl_files) == 1
+    jsonl_rows = [
+        json.loads(line)
+        for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(jsonl_rows) == len(rag_eval.TINY_RAG_EVAL_CASES)
+
+    # 4. `run_vlsp_rag_eval` chạy offline trên chỉ mục VLSP SQLite/BM25 xuất báo cáo chuẩn
+    vlsp_doc = parse_vlsp_legal_corpus_row(
+        {
+            "metadata": {"Id": 202, "DocIdentity": "41/2024/QH15", "DocName": "Luật BHXH 2024"},
+            "chunks": [
+                {
+                    "chương": "Chương IV",
+                    "điều": "Điều 64",
+                    "nội dung": (
+                        "1. Người lao động đóng bảo hiểm xã hội đủ 15 năm được hưởng lương hưu."
+                    ),
+                }
+            ],
+        },
+        repo_id=cfg.base.datasets.legal_corpus.hf_repo_id,
+    )
+    assert vlsp_doc is not None
+    vlsp_db = tmp_path / "vlsp_m4" / "docstore.db"
+    vlsp_bm25 = tmp_path / "vlsp_m4" / "bm25_index.json"
+    ret_vlsp, _ = build_vlsp_combo1_index(
+        cfg,
+        [vlsp_doc],
+        docstore_path=vlsp_db,
+        bm25_index_path=vlsp_bm25,
+    )
+    ret_vlsp.docstore.close()
+
+    qa_sample = parse_vlsp_qa_row(
+        {
+            "id": "vlsp_m4_q1",
+            "question": "Theo Điều 64 Luật 41/2024/QH15 đóng bảo hiểm xã hội bao nhiêu năm?",
+            "answer": "Theo Điều 64 Luật 41/2024/QH15, đóng bảo hiểm xã hội đủ 15 năm.",
+        }
+    )
+    assert qa_sample is not None
+    vlsp_eval_dir = tmp_path / "m4_vlsp_eval"
+    vlsp_report, vlsp_md = rag_eval.run_vlsp_rag_eval(
+        cfg,
+        docstore_path=vlsp_db,
+        bm25_index_path=vlsp_bm25,
+        qa_samples=[qa_sample],
+        embedder_backend="mock",
+        reranker_backend="mock",
+        qdrant_backend="memory",
+        output_dir=vlsp_eval_dir,
+    )
+    assert vlsp_report.num_samples == 1
+    assert vlsp_report.hallucination_rate == 0.0
+    assert vlsp_report.faithfulness >= 0.5
+    assert vlsp_md.is_file() and vlsp_report.jsonl_log_path is not None
+
+    # 5. Xác nhận .env.example, docker-compose.yml và notebooks 00/03 đã nối đủ 2 mắt xích
+    assert "EXTRACTIVE_CHECKPOINT=" in (project_root / ".env.example").read_text(encoding="utf-8")
+    assert "EXTRACTIVE_CHECKPOINT" in (project_root / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    for nb_name in ("00_run_all_colab.ipynb", "03_build_vlsp_rag_eval_colab.ipynb"):
+        nb_raw = (project_root / "notebooks" / nb_name).read_text(encoding="utf-8")
+        assert "src.evaluation.rag_eval" in nb_raw
+        assert "EXTRACTIVE_CHECKPOINT" in nb_raw

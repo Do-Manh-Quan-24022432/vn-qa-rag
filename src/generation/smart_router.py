@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.config import AppConfig
+from src.config import AppConfig, GeneratorConfig
 from src.evaluation.logger import (
     CitationSpanLog,
     EvalLogRecord,
@@ -17,8 +18,14 @@ from src.evaluation.logger import (
     RetrievedChunkLog,
     RouteType,
 )
-from src.generation.llm_client import AsyncLLMClientProtocol
+from src.generation.generator import GroundedExtractiveSynthesisBackend
+from src.generation.llm_client import (
+    AsyncLLMClientProtocol,
+    ChatMessage,
+    OpenAICompatibleAsyncLLMClient,
+)
 from src.generation.prompt_builder import BuiltPrompt, build_combo1_prompt
+from src.generation.prompting import ContextItem, PromptBundle
 from src.generation.router import ExtractiveReaderProtocol
 from src.generation.span_grounder import (
     GroundedCitationSpan,
@@ -711,3 +718,149 @@ class CascadeSmartRouter:
     ) -> CascadeQAResponse:
         """Tiện ích gọi đồng bộ cho CLI / script đánh giá."""
         return asyncio.run(self.aanswer(question, top_k=top_k, mode=mode))
+
+
+_GENERIC_BLOCK_RE = re.compile(r"^\[(\d+)\]\s*(?:[^\n]*)\n", re.MULTILINE)
+_QUESTION_FALLBACK_RE = re.compile(
+    r"(?:Câu hỏi|Question|Yêu cầu)\s*:\s*(.+?)(?:\n\n|\Z)", re.DOTALL
+)
+
+
+class OfflineGroundedAsyncLLMClient:
+    """Async LLM client offline bám sát bằng chứng (không phụ thuộc cứng chuỗi template YAML)."""
+
+    def __init__(
+        self,
+        segmenter: WordSegmenter,
+        *,
+        generator_cfg: GeneratorConfig | None = None,
+    ) -> None:
+        min_cov = generator_cfg.offline_min_query_coverage if generator_cfg else 0.45
+        max_sent = generator_cfg.offline_max_sentences if generator_cfg else 3
+        self._synth = GroundedExtractiveSynthesisBackend(
+            segmenter=segmenter,
+            min_query_coverage=min_cov,
+            max_sentences=max_sent,
+        )
+
+    @staticmethod
+    def _bundle_from_built_prompt(built_prompt: BuiltPrompt) -> PromptBundle:
+        contexts = [
+            ContextItem(
+                index=src.index,
+                parent_id=src.parent_id,
+                doc_id=src.doc_id,
+                section_path=src.hierarchy_path,
+                is_table=src.has_table,
+                char_start=src.start_char,
+                char_end=src.end_char,
+                text=src.text,
+            )
+            for src in built_prompt.sources
+        ]
+        return PromptBundle(
+            question=built_prompt.question,
+            system_prompt=built_prompt.system_prompt,
+            user_prompt=built_prompt.user_prompt,
+            full_prompt=built_prompt.full_prompt,
+            contexts=contexts,
+        )
+
+    @staticmethod
+    def _parse_prompt_bundle(messages: Sequence[ChatMessage]) -> PromptBundle:
+        system_prompt = ""
+        user_prompt = ""
+        for msg in messages:
+            if msg.role == "system":
+                system_prompt = msg.content
+            elif msg.role == "user":
+                user_prompt = msg.content
+
+        q_match = _QUESTION_FALLBACK_RE.search(user_prompt)
+        if q_match:
+            question = normalize_nfc(q_match.group(1).strip())
+            context_region = user_prompt[: q_match.start()]
+        else:
+            paragraphs = [p.strip() for p in user_prompt.split("\n\n") if p.strip()]
+            question = normalize_nfc(paragraphs[-1]) if paragraphs else normalize_nfc(user_prompt)
+            context_region = "\n\n".join(paragraphs[:-1]) if len(paragraphs) > 1 else user_prompt
+
+        matches = list(_GENERIC_BLOCK_RE.finditer(context_region))
+        contexts: list[ContextItem] = []
+        for idx, match in enumerate(matches):
+            body_start = match.end()
+            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(context_region)
+            body = normalize_nfc(context_region[body_start:body_end].strip())
+            if not body:
+                continue
+            cit_idx = int(match.group(1))
+            contexts.append(
+                ContextItem(
+                    index=cit_idx,
+                    parent_id=f"src:p{cit_idx:04d}",
+                    doc_id=f"src_{cit_idx}",
+                    section_path="",
+                    is_table="|" in body,
+                    char_start=0,
+                    char_end=len(body),
+                    text=body,
+                )
+            )
+
+        return PromptBundle(
+            question=question or "câu hỏi",
+            system_prompt=system_prompt or "system",
+            user_prompt=user_prompt or "user",
+            full_prompt=f"{system_prompt}\n\n{user_prompt}",
+            contexts=contexts,
+        )
+
+    async def acomplete(
+        self,
+        messages: Sequence[ChatMessage],
+        generator_cfg: GeneratorConfig,
+    ) -> str:
+        bundle = self._parse_prompt_bundle(messages)
+        return self._synth.generate(bundle, generator_cfg)
+
+    async def astream(
+        self,
+        messages: Sequence[ChatMessage],
+        generator_cfg: GeneratorConfig,
+    ) -> AsyncIterator[str]:
+        full = await self.acomplete(messages, generator_cfg)
+        words = full.split(" ")
+        for idx, word in enumerate(words):
+            yield word + (" " if idx < len(words) - 1 else "")
+
+    async def astream_built_prompt(
+        self,
+        built_prompt: BuiltPrompt,
+        generator_cfg: GeneratorConfig,
+    ) -> AsyncIterator[str]:
+        """Tổng hợp trực tiếp từ `BuiltPrompt` cấu trúc (bền vững khi tùy biến YAML template)."""
+        bundle = self._bundle_from_built_prompt(built_prompt)
+        full = await asyncio.to_thread(self._synth.generate, bundle, generator_cfg)
+        words = full.split(" ")
+        for idx, word in enumerate(words):
+            yield word + (" " if idx < len(words) - 1 else "")
+
+
+def resolve_default_async_llm_client(
+    cfg: AppConfig,
+    *,
+    segmenter: WordSegmenter,
+) -> AsyncLLMClientProtocol:
+    """Tự chọn OpenAI-compatible Async LLM khi có cấu hình `.env`; mặc định dùng bản offline."""
+    env = cfg.env
+    if (
+        cfg.base.project.environment != "local_smoke"
+        and (env.llm_base_url or env.llm_api_key)
+        and cfg.generation.generator.provider
+        in ("openai_compatible", "groq", "gemini", "openai", "ollama")
+    ):
+        return OpenAICompatibleAsyncLLMClient.from_config(cfg)
+    return OfflineGroundedAsyncLLMClient(
+        segmenter=segmenter,
+        generator_cfg=cfg.generation.generator,
+    )

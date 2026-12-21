@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import re
 import tempfile
 import threading
 import time
@@ -14,17 +13,23 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.config import AppConfig, GeneratorConfig, load_config
-from src.generation.generator import GroundedExtractiveSynthesisBackend
+from src.config import AppConfig, load_config
 from src.generation.llm_client import (
     AsyncLLMClientProtocol,
-    ChatMessage,
     OpenAICompatibleAsyncLLMClient,
 )
-from src.generation.prompt_builder import BuiltPrompt, build_combo1_prompt
-from src.generation.prompting import ContextItem, PromptBundle
-from src.generation.router import ExtractiveReaderProtocol, SmokeHeuristicExtractiveReader
-from src.generation.smart_router import CascadeQAResponse, CascadeRoute, CascadeSmartRouter
+from src.generation.prompt_builder import build_combo1_prompt
+from src.generation.router import (
+    ExtractiveReaderProtocol,
+    resolve_default_extractive_reader,
+)
+from src.generation.smart_router import (
+    CascadeQAResponse,
+    CascadeRoute,
+    CascadeSmartRouter,
+    OfflineGroundedAsyncLLMClient,
+    resolve_default_async_llm_client,
+)
 from src.generation.span_grounder import (
     GroundedCitationSpan,
     SpanGrounder,
@@ -42,7 +47,7 @@ from src.ingestion.parent_child_chunker import (
     ParentChildChunker,
     SQLiteParentDocstore,
 )
-from src.ingestion.text_norm import WordSegmenter, create_word_segmenter, normalize_nfc
+from src.ingestion.text_norm import create_word_segmenter, normalize_nfc
 from src.observability.tracing import FeedbackRecord, ObservabilityTracer
 from src.retrieval.bm25_retriever import BM25Retriever
 from src.retrieval.hybrid_retriever import (
@@ -61,11 +66,6 @@ from src.retrieval.qdrant_store import (
 )
 
 QueryMode = Literal["auto_router", "extractive_only", "rag_only"]
-
-_GENERIC_BLOCK_RE = re.compile(r"^\[(\d+)\]\s*(?:[^\n]*)\n", re.MULTILINE)
-_QUESTION_FALLBACK_RE = re.compile(
-    r"(?:Câu hỏi|Question|Yêu cầu)\s*:\s*(.+?)(?:\n\n|\Z)", re.DOTALL
-)
 
 
 class DocumentSummary(BaseModel):
@@ -123,126 +123,6 @@ class StepLatencyBreakdown(BaseModel):
     total_ms: float = Field(default=0.0, ge=0.0)
 
 
-class OfflineGroundedAsyncLLMClient:
-    """Async LLM client offline bám sát bằng chứng (không phụ thuộc cứng chuỗi template YAML)."""
-
-    def __init__(
-        self,
-        segmenter: WordSegmenter,
-        *,
-        generator_cfg: GeneratorConfig | None = None,
-    ) -> None:
-        min_cov = generator_cfg.offline_min_query_coverage if generator_cfg else 0.45
-        max_sent = generator_cfg.offline_max_sentences if generator_cfg else 3
-        self._synth = GroundedExtractiveSynthesisBackend(
-            segmenter=segmenter,
-            min_query_coverage=min_cov,
-            max_sentences=max_sent,
-        )
-
-    @staticmethod
-    def _bundle_from_built_prompt(built_prompt: BuiltPrompt) -> PromptBundle:
-        contexts = [
-            ContextItem(
-                index=src.index,
-                parent_id=src.parent_id,
-                doc_id=src.doc_id,
-                section_path=src.hierarchy_path,
-                is_table=src.has_table,
-                char_start=src.start_char,
-                char_end=src.end_char,
-                text=src.text,
-            )
-            for src in built_prompt.sources
-        ]
-        return PromptBundle(
-            question=built_prompt.question,
-            system_prompt=built_prompt.system_prompt,
-            user_prompt=built_prompt.user_prompt,
-            full_prompt=built_prompt.full_prompt,
-            contexts=contexts,
-        )
-
-    @staticmethod
-    def _parse_prompt_bundle(messages: Sequence[ChatMessage]) -> PromptBundle:
-        system_prompt = ""
-        user_prompt = ""
-        for msg in messages:
-            if msg.role == "system":
-                system_prompt = msg.content
-            elif msg.role == "user":
-                user_prompt = msg.content
-
-        q_match = _QUESTION_FALLBACK_RE.search(user_prompt)
-        if q_match:
-            question = normalize_nfc(q_match.group(1).strip())
-            context_region = user_prompt[: q_match.start()]
-        else:
-            paragraphs = [p.strip() for p in user_prompt.split("\n\n") if p.strip()]
-            question = normalize_nfc(paragraphs[-1]) if paragraphs else normalize_nfc(user_prompt)
-            context_region = "\n\n".join(paragraphs[:-1]) if len(paragraphs) > 1 else user_prompt
-
-        matches = list(_GENERIC_BLOCK_RE.finditer(context_region))
-        contexts: list[ContextItem] = []
-        for idx, match in enumerate(matches):
-            body_start = match.end()
-            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(context_region)
-            body = normalize_nfc(context_region[body_start:body_end].strip())
-            if not body:
-                continue
-            cit_idx = int(match.group(1))
-            contexts.append(
-                ContextItem(
-                    index=cit_idx,
-                    parent_id=f"src:p{cit_idx:04d}",
-                    doc_id=f"src_{cit_idx}",
-                    section_path="",
-                    is_table="|" in body,
-                    char_start=0,
-                    char_end=len(body),
-                    text=body,
-                )
-            )
-
-        return PromptBundle(
-            question=question or "câu hỏi",
-            system_prompt=system_prompt or "system",
-            user_prompt=user_prompt or "user",
-            full_prompt=f"{system_prompt}\n\n{user_prompt}",
-            contexts=contexts,
-        )
-
-    async def acomplete(
-        self,
-        messages: Sequence[ChatMessage],
-        generator_cfg: GeneratorConfig,
-    ) -> str:
-        bundle = self._parse_prompt_bundle(messages)
-        return self._synth.generate(bundle, generator_cfg)
-
-    async def astream(
-        self,
-        messages: Sequence[ChatMessage],
-        generator_cfg: GeneratorConfig,
-    ) -> AsyncIterator[str]:
-        full = await self.acomplete(messages, generator_cfg)
-        words = full.split(" ")
-        for idx, word in enumerate(words):
-            yield word + (" " if idx < len(words) - 1 else "")
-
-    async def astream_built_prompt(
-        self,
-        built_prompt: BuiltPrompt,
-        generator_cfg: GeneratorConfig,
-    ) -> AsyncIterator[str]:
-        """Tổng hợp trực tiếp từ `BuiltPrompt` cấu trúc (bền vững khi tùy biến YAML template)."""
-        bundle = self._bundle_from_built_prompt(built_prompt)
-        full = await asyncio.to_thread(self._synth.generate, bundle, generator_cfg)
-        words = full.split(" ")
-        for idx, word in enumerate(words):
-            yield word + (" " if idx < len(words) - 1 else "")
-
-
 class QAService:
     """Dịch vụ Combo 1 Production: an toàn luồng, non-blocking async, Qdrant/SQLite & Langfuse."""
 
@@ -257,6 +137,7 @@ class QAService:
         reranker: RerankerProtocol | None = None,
         llm_client: AsyncLLMClientProtocol | None = None,
         extractive_reader: ExtractiveReaderProtocol | None = None,
+        extractive_checkpoint: Path | str | None = None,
         tracer: ObservabilityTracer | None = None,
         load_default_tiny_doc: bool = True,
         vlsp_corpus_jsonl: Path | None = None,
@@ -291,7 +172,12 @@ class QAService:
         )
 
         self.extractive_reader: ExtractiveReaderProtocol = (
-            extractive_reader or SmokeHeuristicExtractiveReader(self.segmenter)
+            extractive_reader
+            or resolve_default_extractive_reader(
+                cfg,
+                segmenter=self.segmenter,
+                checkpoint_path=extractive_checkpoint,
+            )
         )
         self.llm_client: AsyncLLMClientProtocol = llm_client or self._resolve_default_llm_client()
         self.span_grounder = SpanGrounder(
@@ -432,18 +318,7 @@ class QAService:
         return InMemoryQdrantChildStore(distance=self.cfg.rag.qdrant.distance)
 
     def _resolve_default_llm_client(self) -> AsyncLLMClientProtocol:
-        env = self.cfg.env
-        if (
-            self.cfg.base.project.environment != "local_smoke"
-            and (env.llm_base_url or env.llm_api_key)
-            and self.cfg.generation.generator.provider
-            in ("openai_compatible", "groq", "gemini", "openai", "ollama")
-        ):
-            return OpenAICompatibleAsyncLLMClient.from_config(self.cfg)
-        return OfflineGroundedAsyncLLMClient(
-            segmenter=self.segmenter,
-            generator_cfg=self.cfg.generation.generator,
-        )
+        return resolve_default_async_llm_client(self.cfg, segmenter=self.segmenter)
 
     def _index_parsed_document(self, parsed_doc: ParsedDoclingDocument) -> DocumentSummary:
         chunked = self.chunker.chunk(parsed_doc, persist_parents=False)
@@ -678,6 +553,12 @@ class QAService:
                 "runtime_backend": self.cfg.rag.runtime_backend,
                 "extractive": self.cfg.extractive.model.backbone,
                 "extractive_backend": type(self.extractive_reader).__name__,
+                "extractive_checkpoint": getattr(self.extractive_reader, "checkpoint_path", None),
+                "extractive_threshold": getattr(
+                    self.extractive_reader,
+                    "no_answer_threshold",
+                    self.cfg.extractive.no_answer.threshold,
+                ),
                 "dense": self.cfg.rag.dense.model_name,
                 "dense_backend": type(self.retriever.dense.embedder).__name__,
                 "reranker": self.cfg.rag.reranker.model_name,

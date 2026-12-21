@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import importlib.util
+import tempfile
 from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from src.config import AppConfig
+from src.config import AppConfig, load_config
 from src.evaluation.logger import RegressionJSONLLogger
 from src.evaluation.retrieval_eval import target_matches_haystack
 from src.generation.citation_verifier import (
@@ -18,15 +22,43 @@ from src.generation.citation_verifier import (
     is_abstention_answer,
     strip_inline_citations,
 )
-from src.generation.router import AdaptiveQAResponse
-from src.generation.smart_router import CascadeQAResponse
+from src.generation.llm_client import AsyncLLMClientProtocol, OpenAICompatibleAsyncLLMClient
+from src.generation.router import (
+    AdaptiveQAResponse,
+    ExtractiveReaderProtocol,
+    resolve_default_extractive_reader,
+)
+from src.generation.smart_router import (
+    CascadeQAResponse,
+    CascadeSmartRouter,
+    RouterMode,
+    resolve_default_async_llm_client,
+)
+from src.generation.span_grounder import SpanGrounder
+from src.ingestion.docling_parser import DoclingDocumentParser
+from src.ingestion.parent_child_chunker import ParentChildChunker, SQLiteParentDocstore
 from src.ingestion.text_norm import (
     WordSegmenter,
     create_word_segmenter,
     normalize_nfc,
     tokenize_for_bm25,
 )
-from src.retrieval.hybrid_retriever import ExpandedParentResult
+from src.retrieval.bm25_retriever import BM25Retriever
+from src.retrieval.hybrid_retriever import (
+    BGEReranker,
+    Combo1HybridRetriever,
+    ExpandedParentResult,
+    MockLexicalReranker,
+    RerankerProtocol,
+)
+from src.retrieval.qdrant_store import (
+    BGEEmbedder,
+    ChildVectorStoreProtocol,
+    DenseEmbedderProtocol,
+    InMemoryQdrantChildStore,
+    MockDenseEmbedder,
+    QdrantChildStore,
+)
 
 
 class RAGEvalCase(BaseModel):
@@ -664,3 +696,482 @@ def evaluate_combo1_rag(
         samples=sample_results,
         jsonl_log_path=saved_jsonl,
     )
+
+
+TINY_RAG_EVAL_CASES: tuple[Combo1RAGEvalCase, ...] = (
+    Combo1RAGEvalCase(
+        sample_id="tiny_rag_01",
+        question=(
+            "Thời hạn nộp đơn đề nghị phúc khảo bài thi kết thúc học phần "
+            "là bao nhiêu ngày làm việc?"
+        ),
+        reference_answer="7 ngày làm việc",
+        expected_targets=["Điều 3"],
+        is_unanswerable=False,
+    ),
+    Combo1RAGEvalCase(
+        sample_id="tiny_rag_02",
+        question=(
+            "Thời gian tối đa để hoàn thành chương trình đào tạo đại học chuẩn 4 năm "
+            "là bao nhiêu năm học?"
+        ),
+        reference_answer="8 năm học",
+        expected_targets=["Điều 1"],
+        is_unanswerable=False,
+    ),
+    Combo1RAGEvalCase(
+        sample_id="tiny_rag_03",
+        question="So sánh điều kiện và mức hưởng giữa học bổng loại Xuất sắc và loại Giỏi?",
+        reference_answer=(
+            "Xuất sắc từ 3,60 trở lên mức 120% học phí; Giỏi từ 3,20 đến dưới 3,60 mức 110% học phí"
+        ),
+        expected_targets=["Điều 5"],
+        is_unanswerable=False,
+    ),
+    Combo1RAGEvalCase(
+        sample_id="tiny_rag_04",
+        question="Hãy tổng hợp và so sánh điểm chữ A, B+ và B trong bảng quy đổi thang điểm 4?",
+        reference_answer="Điểm A là 4,0; B+ là 3,5; B là 3,0",
+        expected_targets=["Điều 4"],
+        is_unanswerable=False,
+    ),
+    Combo1RAGEvalCase(
+        sample_id="tiny_rag_05",
+        question="Thủ đô của nước Pháp là thành phố nào?",
+        reference_answer="",
+        expected_targets=[],
+        is_unanswerable=True,
+    ),
+)
+
+
+def format_combo1_rag_report_markdown(report: Combo1RAGEvalReport) -> str:
+    """Xuất báo cáo đánh giá Milestone 4 dạng bảng Markdown kèm phân bố Router và Error Analysis."""
+    lines = [
+        f"## Báo cáo Đánh giá Verifiable RAG Combo 1 (`{report.run_id}`)",
+        "",
+        f"- **Số mẫu đánh giá**: `{report.num_samples}`",
+        f"- **Config Hash**: `{report.config_hash[:16]}...`",
+        "",
+        "### 1. Chỉ số Chất lượng, Hallucination & Độ trễ",
+        "",
+        "| Chỉ số | Giá trị |",
+        "| :--- | ---: |",
+        f"| Faithfulness | {report.faithfulness:.4f} |",
+        f"| Answer Relevancy | {report.answer_relevancy:.4f} |",
+        f"| Context Precision | {report.context_precision:.4f} |",
+        f"| Context Recall | {report.context_recall:.4f} |",
+        f"| Abstention Accuracy | {report.abstention_accuracy:.4f} |",
+        f"| Citation Precision | {report.citation_precision:.4f} |",
+        f"| Hallucination Rate | {report.hallucination_rate:.4f} |",
+        f"| Latency Mean (ms) | {report.latency.mean_ms:.3f} |",
+        f"| Latency P50 (ms) | {report.latency.p50_ms:.3f} |",
+        f"| Latency P95 (ms) | {report.latency.p95_ms:.3f} |",
+        "",
+        "### 2. Phân bố Định tuyến Cascade Smart Router",
+        "",
+        "| Nhánh | Số lượng | Tỷ lệ |",
+        "| :--- | ---: | ---: |",
+    ]
+    for route_name in ("extractive", "rag", "abstain"):
+        cnt = report.routing.counts.get(route_name, 0)
+        ratio = report.routing.ratios.get(route_name, 0.0) * 100.0
+        lines.append(f"| `{route_name}` | {cnt} | {ratio:.1f}% |")
+
+    err_counter: Counter[str] = Counter()
+    for sample in report.samples:
+        err_counter.update(sample.error_categories)
+
+    lines.extend(["", "### 3. Phân loại Lỗi (Error Analysis)", ""])
+    if not err_counter:
+        lines.append("Không ghi nhận lỗi ảo giác, trích dẫn ma hay bỏ sót ngữ cảnh.")
+    else:
+        lines.extend(["| Loại lỗi | Số mẫu |", "| :--- | ---: |"])
+        for err_name, err_cnt in err_counter.most_common():
+            lines.append(f"| `{err_name}` | {err_cnt} |")
+
+    if report.jsonl_log_path:
+        lines.extend(["", f"- **JSONL Error Analysis Log**: `{report.jsonl_log_path}`"])
+    return "\n".join(lines) + "\n"
+
+
+async def _run_router_batch(
+    router: CascadeSmartRouter,
+    cases: Sequence[Combo1RAGEvalCase],
+    *,
+    mode: RouterMode = "auto_router",
+) -> list[CascadeQAResponse]:
+    responses: list[CascadeQAResponse] = []
+    try:
+        for case in cases:
+            responses.append(await router.aanswer(case.question, mode=mode))
+    finally:
+        if isinstance(router.llm_client, OpenAICompatibleAsyncLLMClient):
+            await router.llm_client.aclose()
+    return responses
+
+
+def _save_rag_markdown_report(
+    report: Combo1RAGEvalReport,
+    *,
+    output_dir: Path,
+) -> Path:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    md_path = output_dir / f"{report.run_id}.md"
+    md_path.write_text(format_combo1_rag_report_markdown(report), encoding="utf-8")
+    return md_path
+
+
+def run_tiny_rag_smoke_eval(
+    cfg: AppConfig | None = None,
+    *,
+    output_dir: Path | None = None,
+    extractive_checkpoint: Path | str | None = None,
+    mode: RouterMode = "auto_router",
+    use_ragas: bool = False,
+    llm_client: AsyncLLMClientProtocol | None = None,
+    extractive_reader: ExtractiveReaderProtocol | None = None,
+) -> tuple[Combo1RAGEvalReport, Path]:
+    """Chạy đánh giá nhanh Milestone 4 trên `quy_che_dao_tao_mau.md` phủ đủ 3 nhánh Router."""
+    active_cfg = cfg or load_config()
+    reg_path = active_cfg.resolve_path(active_cfg.base.paths.tiny_regulation_path)
+    segmenter = create_word_segmenter(active_cfg.base.nlp, project_root=active_cfg.project_root)
+
+    with tempfile.TemporaryDirectory(prefix="vn_qa_rag_eval_") as tmp_dir:
+        docstore = SQLiteParentDocstore(Path(tmp_dir) / "docstore.db")
+        try:
+            parsed = DoclingDocumentParser(active_cfg.rag.docling).parse_file(reg_path)
+            chunked = ParentChildChunker(active_cfg.rag.chunking, docstore=docstore).chunk(parsed)
+            retriever = Combo1HybridRetriever(
+                active_cfg,
+                docstore=docstore,
+                segmenter=segmenter,
+            )
+            retriever.index_chunked_documents([chunked])
+            reader = extractive_reader or resolve_default_extractive_reader(
+                active_cfg,
+                segmenter=segmenter,
+                checkpoint_path=extractive_checkpoint,
+            )
+            client = llm_client or resolve_default_async_llm_client(active_cfg, segmenter=segmenter)
+            grounder = SpanGrounder(
+                active_cfg.generation.generator,
+                active_cfg.generation.span_grounding,
+                segmenter=segmenter,
+                extractive_reader=reader,
+            )
+            router = CascadeSmartRouter(
+                active_cfg,
+                retriever=retriever,
+                llm_client=client,
+                extractive_reader=reader,
+                span_grounder=grounder,
+                segmenter=segmenter,
+            )
+            responses = asyncio.run(_run_router_batch(router, TINY_RAG_EVAL_CASES, mode=mode))
+            target_dir = output_dir or active_cfg.resolve_path(
+                active_cfg.generation.evaluation.eval_log_dir
+            )
+            report = evaluate_combo1_rag(
+                TINY_RAG_EVAL_CASES,
+                responses,
+                active_cfg,
+                segmenter=segmenter,
+                output_dir=target_dir,
+                milestone="milestone_4_tiny_smoke",
+                use_ragas=use_ragas,
+            )
+            md_path = _save_rag_markdown_report(report, output_dir=target_dir)
+            return report, md_path
+        finally:
+            docstore.close()
+
+
+def _resolve_eval_backends(
+    cfg: AppConfig,
+    *,
+    segmenter: WordSegmenter,
+    embedder_backend: Literal["auto", "mock", "bge_m3"],
+    reranker_backend: Literal["auto", "mock", "bge_reranker"],
+    qdrant_backend: Literal["auto", "memory", "qdrant"],
+    qdrant_local_path: Path | None,
+    device: str | None,
+) -> tuple[DenseEmbedderProtocol, ChildVectorStoreProtocol, RerankerProtocol]:
+    has_st = importlib.util.find_spec("sentence_transformers") is not None
+    has_qd = importlib.util.find_spec("qdrant_client") is not None
+
+    use_bge_emb = embedder_backend == "bge_m3" or (
+        embedder_backend == "auto"
+        and cfg.base.project.environment != "local_smoke"
+        and cfg.rag.runtime_backend != "mock"
+        and has_st
+    )
+    embedder: DenseEmbedderProtocol = (
+        BGEEmbedder(cfg.rag.dense, device=device)
+        if use_bge_emb
+        else MockDenseEmbedder(
+            embedding_dim=cfg.rag.dense.embedding_dim,
+            segmenter=segmenter,
+            normalize=cfg.rag.dense.normalize_embeddings,
+        )
+    )
+
+    use_bge_rr = reranker_backend == "bge_reranker" or (
+        reranker_backend == "auto"
+        and cfg.base.project.environment != "local_smoke"
+        and cfg.rag.runtime_backend != "mock"
+        and has_st
+    )
+    reranker: RerankerProtocol = (
+        BGEReranker(cfg.rag.reranker, device=device)
+        if use_bge_rr
+        else MockLexicalReranker(segmenter)
+    )
+
+    qd_cfg = cfg.rag.qdrant
+    if qdrant_local_path is not None:
+        qd_cfg = qd_cfg.model_copy(update={"mode": "local", "local_path": str(qdrant_local_path)})
+    resolved_qd_dir = cfg.resolve_path(qd_cfg.local_path)
+    use_qdrant = qdrant_backend == "qdrant" or (
+        qdrant_backend == "auto" and has_qd and (resolved_qd_dir / "meta.json").is_file()
+    )
+    store: ChildVectorStoreProtocol = (
+        QdrantChildStore(
+            qd_cfg,
+            embedding_dim=embedder.embedding_dim,
+            project_root=cfg.project_root,
+        )
+        if use_qdrant
+        else InMemoryQdrantChildStore(distance=qd_cfg.distance)
+    )
+    return embedder, store, reranker
+
+
+def run_vlsp_rag_eval(
+    cfg: AppConfig | None = None,
+    *,
+    docstore_path: Path | None = None,
+    bm25_index_path: Path | None = None,
+    qdrant_local_path: Path | None = None,
+    extractive_checkpoint: Path | str | None = None,
+    split: Literal["val", "test"] = "val",
+    max_cases: int | None = None,
+    mode: RouterMode = "auto_router",
+    use_ragas: bool = False,
+    output_dir: Path | None = None,
+    embedder_backend: Literal["auto", "mock", "bge_m3"] = "auto",
+    reranker_backend: Literal["auto", "mock", "bge_reranker"] = "auto",
+    qdrant_backend: Literal["auto", "memory", "qdrant"] = "auto",
+    device: str | None = None,
+    qa_samples: Sequence[Any] | None = None,
+    llm_client: AsyncLLMClientProtocol | None = None,
+    extractive_reader: ExtractiveReaderProtocol | None = None,
+) -> tuple[Combo1RAGEvalReport, Path]:
+    """Đánh giá Milestone 4 trên tập held-out `vlsp2025-qa-non-reasoning` cùng chỉ mục Combo 1."""
+    from src.ingestion.hf_datasets import (
+        load_vlsp_qa_non_reasoning,
+        split_vlsp_qa_deterministic,
+        vlsp_samples_to_rag_eval_cases,
+    )
+
+    active_cfg = cfg or load_config()
+    segmenter = create_word_segmenter(active_cfg.base.nlp, project_root=active_cfg.project_root)
+    resolved_db = docstore_path or active_cfg.resolve_path(
+        active_cfg.rag.chunking.docstore_sqlite_path
+    )
+    if not resolved_db.is_file():
+        raise FileNotFoundError(
+            f"Không tìm thấy SQLite Parent Docstore tại '{resolved_db}'. "
+            "Hãy chạy `python -m src.ingestion.build_vlsp_index` trước."
+        )
+
+    if qa_samples is None:
+        qa_cfg = active_cfg.base.datasets.legal_qa
+        all_samples = load_vlsp_qa_non_reasoning(active_cfg)
+        _, val_split, test_split = split_vlsp_qa_deterministic(
+            all_samples,
+            val_ratio=qa_cfg.val_ratio,
+            test_ratio=qa_cfg.test_ratio,
+            seed=active_cfg.base.project.seed,
+        )
+        chosen_split = test_split if split == "test" else val_split
+        default_limit = max_cases if max_cases is not None else qa_cfg.eval_max_queries
+        cases = vlsp_samples_to_rag_eval_cases(chosen_split, max_cases=default_limit)
+    else:
+        cases = vlsp_samples_to_rag_eval_cases(qa_samples, max_cases=max_cases)
+
+    if not cases:
+        raise ValueError("Không có mẫu đánh giá VLSP 2025 QA nào hợp lệ.")
+
+    docstore = SQLiteParentDocstore(resolved_db)
+    embedder, store, reranker = _resolve_eval_backends(
+        active_cfg,
+        segmenter=segmenter,
+        embedder_backend=embedder_backend,
+        reranker_backend=reranker_backend,
+        qdrant_backend=qdrant_backend,
+        qdrant_local_path=qdrant_local_path,
+        device=device,
+    )
+    try:
+        retriever = Combo1HybridRetriever(
+            active_cfg,
+            docstore=docstore,
+            segmenter=segmenter,
+            embedder=embedder,
+            vector_store=store,
+            reranker=reranker,
+        )
+        resolved_bm25 = bm25_index_path or active_cfg.resolve_path(active_cfg.rag.bm25.index_path)
+        bm25_loaded = False
+        if resolved_bm25.is_file():
+            try:
+                retriever.bm25 = BM25Retriever.load(
+                    resolved_bm25,
+                    active_cfg.rag.bm25,
+                    active_cfg.base.nlp,
+                    segmenter=segmenter,
+                )
+                bm25_loaded = retriever.bm25.size > 0
+            except Exception:
+                bm25_loaded = False
+
+        if not bm25_loaded or retriever.dense.store.count() == 0:
+            chunker = ParentChildChunker(active_cfg.rag.chunking, docstore=docstore)
+            all_children = []
+            for doc in docstore.list_documents():
+                chunked = chunker.chunk(doc, persist_parents=False)
+                all_children.extend(chunked.children)
+            if not bm25_loaded and all_children:
+                retriever.bm25.fit(all_children)
+            if retriever.dense.store.count() == 0 and all_children:
+                retriever.dense.index_children(all_children)
+
+        reader = extractive_reader or resolve_default_extractive_reader(
+            active_cfg,
+            segmenter=segmenter,
+            checkpoint_path=extractive_checkpoint,
+            device=device,
+        )
+        client = llm_client or resolve_default_async_llm_client(active_cfg, segmenter=segmenter)
+        grounder = SpanGrounder(
+            active_cfg.generation.generator,
+            active_cfg.generation.span_grounding,
+            segmenter=segmenter,
+            extractive_reader=reader,
+        )
+        router = CascadeSmartRouter(
+            active_cfg,
+            retriever=retriever,
+            llm_client=client,
+            extractive_reader=reader,
+            span_grounder=grounder,
+            segmenter=segmenter,
+        )
+        responses = asyncio.run(_run_router_batch(router, cases, mode=mode))
+        target_dir = output_dir or active_cfg.resolve_path(
+            active_cfg.generation.evaluation.eval_log_dir
+        )
+        report = evaluate_combo1_rag(
+            cases,
+            responses,
+            active_cfg,
+            segmenter=segmenter,
+            output_dir=target_dir,
+            milestone=f"milestone_4_vlsp_{split}",
+            use_ragas=use_ragas,
+        )
+        md_path = _save_rag_markdown_report(report, output_dir=target_dir)
+        return report, md_path
+    finally:
+        store_close = getattr(store, "close", None)
+        if callable(store_close):
+            store_close()
+        docstore.close()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "CLI đánh giá Milestone 4 (RAGAS, Hallucination, Citation Precision, "
+            "Cascade Smart Router & Error Analysis JSONL/Markdown)."
+        )
+    )
+    parser.add_argument("--config-dir", type=Path, default=None)
+    parser.add_argument(
+        "--source",
+        choices=("tiny", "vlsp_qa_hf"),
+        default="tiny",
+        help="Nguồn câu hỏi đánh giá (`tiny` offline nhanh hoặc `vlsp_qa_hf` trên VLSP 2025).",
+    )
+    parser.add_argument("--docstore-path", type=Path, default=None)
+    parser.add_argument("--bm25-index-path", type=Path, default=None)
+    parser.add_argument("--qdrant-local-path", type=Path, default=None)
+    parser.add_argument("--extractive-checkpoint", type=str, default=None)
+    parser.add_argument("--split", choices=("val", "test"), default="val")
+    parser.add_argument("--max-cases", type=int, default=None)
+    parser.add_argument(
+        "--mode",
+        choices=("auto_router", "extractive_only", "rag_only"),
+        default="auto_router",
+    )
+    parser.add_argument(
+        "--embedder",
+        choices=("auto", "mock", "bge_m3"),
+        default="auto",
+    )
+    parser.add_argument(
+        "--reranker",
+        choices=("auto", "mock", "bge_reranker"),
+        default="auto",
+    )
+    parser.add_argument(
+        "--qdrant-backend",
+        choices=("auto", "memory", "qdrant"),
+        default="auto",
+    )
+    parser.add_argument("--device", type=str, default=None)
+    parser.add_argument(
+        "--use-ragas",
+        action="store_true",
+        help="Dùng thư viện `ragas` thật (yêu cầu nhóm gói [eval] + API key LLM).",
+    )
+    parser.add_argument("--output-dir", type=Path, default=None)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    cfg = load_config(args.config_dir)
+    if args.source == "tiny":
+        report, md_path = run_tiny_rag_smoke_eval(
+            cfg,
+            output_dir=args.output_dir,
+            extractive_checkpoint=args.extractive_checkpoint,
+            mode=args.mode,
+            use_ragas=args.use_ragas,
+        )
+    else:
+        report, md_path = run_vlsp_rag_eval(
+            cfg,
+            docstore_path=args.docstore_path,
+            bm25_index_path=args.bm25_index_path,
+            qdrant_local_path=args.qdrant_local_path,
+            extractive_checkpoint=args.extractive_checkpoint,
+            split=args.split,
+            max_cases=args.max_cases,
+            mode=args.mode,
+            use_ragas=args.use_ragas,
+            output_dir=args.output_dir,
+            embedder_backend=args.embedder,
+            reranker_backend=args.reranker,
+            qdrant_backend=args.qdrant_backend,
+            device=args.device,
+        )
+    print(format_combo1_rag_report_markdown(report))
+    print(f"Markdown report saved to: {md_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

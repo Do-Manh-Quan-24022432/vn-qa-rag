@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import re
+import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -21,7 +26,10 @@ from src.extractive.dataset import (
     SubwordTokenizerProtocol,
     build_extractive_features,
 )
-from src.extractive.model import TrainableExtractiveModelProtocol
+from src.extractive.model import (
+    TrainableExtractiveModelProtocol,
+    load_hf_extractive_model_and_tokenizer,
+)
 from src.extractive.predictor import ExtractivePrediction, postprocess_extractive_predictions
 from src.generation.citation_verifier import (
     CitationVerificationResult,
@@ -95,6 +103,171 @@ class ModelExtractiveReader:
             no_answer_threshold=self.cfg.extractive.no_answer.threshold,
         )
         return preds[example_id]
+
+
+def is_valid_local_hf_checkpoint(path: Path) -> bool:
+    """Kiểm tra thư mục chứa checkpoint Hugging Face hợp lệ (có `config.json`)."""
+    return path.is_dir() and (path / "config.json").is_file()
+
+
+def _looks_like_hf_repo_id(raw_value: str) -> bool:
+    parts = raw_value.split("/")
+    if len(parts) != 2:
+        return False
+    if raw_value.startswith((".", "/", "\\")) or ":" in raw_value:
+        return False
+    return all(bool(p.strip()) for p in parts)
+
+
+class HFCheckpointExtractiveReader:
+    """Extractive QA Reader nạp lười (lazy) checkpoint PhoBERT-v2 / XLM-R + `threshold.json`.
+
+    Thiết kế an toàn luồng (`RLock`) cho FastAPI `asyncio.to_thread`, tự động ưu tiên
+    `best_threshold` lưu cạnh checkpoint từ Milestone 2 để tránh lệch ngưỡng No-Answer.
+    """
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path,
+        cfg: AppConfig,
+        *,
+        segmenter: WordSegmenter | None = None,
+        device: str | None = None,
+        no_answer_threshold: float | None = None,
+        loader_fn: Callable[
+            [AppConfig, str, str | None],
+            tuple[TrainableExtractiveModelProtocol, SubwordTokenizerProtocol],
+        ]
+        | None = None,
+    ) -> None:
+        self.checkpoint_path = str(checkpoint_path)
+        self.cfg = cfg
+        self.segmenter = segmenter or create_word_segmenter(
+            cfg.base.nlp, project_root=cfg.project_root
+        )
+        self.device = device
+        self._loader_fn = loader_fn
+        self._lock = threading.RLock()
+        self._model: TrainableExtractiveModelProtocol | None = None
+        self._tokenizer: SubwordTokenizerProtocol | None = None
+        self.no_answer_threshold, self.threshold_source = self._resolve_threshold(
+            no_answer_threshold
+        )
+
+    def _resolve_threshold(self, explicit_threshold: float | None) -> tuple[float, str]:
+        if explicit_threshold is not None:
+            return float(explicit_threshold), "explicit_override"
+        ckpt_dir = Path(self.checkpoint_path)
+        thr_file = ckpt_dir / "threshold.json"
+        if ckpt_dir.is_dir() and thr_file.is_file():
+            raw = json.loads(thr_file.read_text(encoding="utf-8"))
+            if "best_threshold" in raw:
+                return float(raw["best_threshold"]), "checkpoint_threshold_json"
+        return self.cfg.extractive.no_answer.threshold, "config_default"
+
+    def _ensure_loaded(
+        self,
+    ) -> tuple[TrainableExtractiveModelProtocol, SubwordTokenizerProtocol]:
+        if self._model is None or self._tokenizer is None:
+            if self._loader_fn is not None:
+                model, tokenizer = self._loader_fn(self.cfg, self.checkpoint_path, self.device)
+            else:
+                model, tokenizer = load_hf_extractive_model_and_tokenizer(
+                    self.cfg,
+                    model_path_or_id=self.checkpoint_path,
+                    device=self.device,
+                )
+            self._model = model
+            self._tokenizer = tokenizer
+        return self._model, self._tokenizer
+
+    def extract(self, question: str, context: str, *, example_id: str) -> ExtractivePrediction:
+        example = ExtractiveExample(
+            id=example_id,
+            context=normalize_nfc(context),
+            question=normalize_nfc(question),
+            answers=[],
+            is_impossible=False,
+        )
+        with self._lock:
+            model, tokenizer = self._ensure_loaded()
+            features = build_extractive_features(
+                [example],
+                tokenizer,
+                self.cfg.extractive.model,
+                segmenter=self.segmenter,
+                is_training=False,
+            )
+            logits = model.predict_logits(features)
+        preds = postprocess_extractive_predictions(
+            features,
+            logits,
+            self.cfg.extractive.model,
+            no_answer_threshold=self.no_answer_threshold,
+        )
+        return preds[example_id]
+
+
+def resolve_default_extractive_reader(
+    cfg: AppConfig,
+    *,
+    segmenter: WordSegmenter,
+    checkpoint_path: str | Path | None = None,
+    device: str | None = None,
+    loader_fn: Callable[
+        [AppConfig, str, str | None],
+        tuple[TrainableExtractiveModelProtocol, SubwordTokenizerProtocol],
+    ]
+    | None = None,
+) -> ExtractiveReaderProtocol:
+    """Tự nạp checkpoint PhoBERT-v2/XLM-R đã train nếu khả dụng; ngược lại dùng smoke reader."""
+    raw_ckpt = (
+        str(checkpoint_path).strip()
+        if checkpoint_path is not None
+        else (cfg.env.extractive_checkpoint or "").strip()
+    )
+    resolved_device = device if device is not None else cfg.env.extractive_device
+    has_hf_ml = loader_fn is not None or (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("transformers") is not None
+    )
+
+    if raw_ckpt:
+        local_cand = cfg.resolve_path(raw_ckpt)
+        if has_hf_ml and is_valid_local_hf_checkpoint(local_cand):
+            return HFCheckpointExtractiveReader(
+                local_cand,
+                cfg,
+                segmenter=segmenter,
+                device=resolved_device,
+                loader_fn=loader_fn,
+            )
+        if has_hf_ml and not local_cand.exists() and _looks_like_hf_repo_id(raw_ckpt):
+            return HFCheckpointExtractiveReader(
+                raw_ckpt,
+                cfg,
+                segmenter=segmenter,
+                device=resolved_device,
+                loader_fn=loader_fn,
+            )
+        return SmokeHeuristicExtractiveReader(segmenter)
+
+    if (
+        cfg.base.project.environment != "local_smoke"
+        and cfg.rag.runtime_backend != "mock"
+        and has_hf_ml
+    ):
+        default_dir = cfg.resolve_path(cfg.extractive.training.output_dir)
+        if is_valid_local_hf_checkpoint(default_dir):
+            return HFCheckpointExtractiveReader(
+                default_dir,
+                cfg,
+                segmenter=segmenter,
+                device=resolved_device,
+                loader_fn=loader_fn,
+            )
+
+    return SmokeHeuristicExtractiveReader(segmenter)
 
 
 class SmokeHeuristicExtractiveReader:
