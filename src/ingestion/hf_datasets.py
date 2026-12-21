@@ -17,7 +17,7 @@ import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -47,7 +47,7 @@ _SAFE_DOC_ID_RE = re.compile(r"[^0-9A-Za-z_.-]+")
 
 
 class VLSP2025QASample(BaseModel):
-    """Một mẫu hỏi đáp pháp luật tiếng Việt chuẩn hóa NFC từ `vlsp2025-qa-non-reasoning`."""
+    """Một mẫu hỏi đáp pháp luật tiếng Việt chuẩn hóa NFC (hỗ trợ thangvip & VLSP 2025)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -69,6 +69,29 @@ class VLSP2025QASample(BaseModel):
             {"role": str(m["role"]), "content": normalize_nfc(str(m["content"]))}
             for m in self.messages
         ]
+        return self
+
+
+class LegalRAGBenchmarkSample(BaseModel):
+    """Mẫu benchmark RAG pháp luật 3 nhánh (`factoid` / `multi-hop` / `unanswerable`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sample_id: str = Field(min_length=1)
+    question: str = Field(min_length=1)
+    ground_truth_contexts: list[str] = Field(default_factory=list)
+    ground_truth_answer: str = ""
+    question_type: Literal["factoid", "multi-hop", "unanswerable"] = "factoid"
+    is_unanswerable: bool = False
+
+    @model_validator(mode="after")
+    def enforce_nfc(self) -> LegalRAGBenchmarkSample:
+        self.sample_id = normalize_nfc(self.sample_id)
+        self.question = normalize_nfc(self.question)
+        self.ground_truth_contexts = [
+            normalize_nfc(c) for c in self.ground_truth_contexts if normalize_nfc(c).strip()
+        ]
+        self.ground_truth_answer = normalize_nfc(self.ground_truth_answer)
         return self
 
 
@@ -353,6 +376,96 @@ def _format_heading_line(prefix: str, label: str, *, fallback_prefix: str) -> st
     return f"{prefix} {fallback_prefix} {clean}"
 
 
+def _extract_article_heading_and_body(article_content: str) -> tuple[str, str]:
+    nfc = normalize_nfc(article_content).strip()
+    if not nfc:
+        return "", ""
+    lines = [ln.strip() for ln in nfc.splitlines() if ln.strip()]
+    if not lines:
+        return "", ""
+    first = lines[0]
+    if re.match(r"^(?:#+\s*)?Điều\s+\d+[a-zđ]?\b", first, re.IGNORECASE):
+        body = "\n".join(lines[1:]).strip()
+        return first, body
+    return "", nfc
+
+
+def group_thangvip_articles_to_documents(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    parser: DoclingDocumentParser | None = None,
+    repo_id: str | None = None,
+    max_documents: int | None = None,
+) -> list[ParsedDoclingDocument]:
+    """Gom các điều luật cùng `doc_name` từ `thangvip/vietnamese-legal-qa` thành văn bản luật."""
+    grouped_articles: dict[str, list[tuple[str, str]]] = {}
+    doc_types: dict[str, str] = {}
+
+    for row in rows:
+        doc_name = normalize_nfc(str(row.get("doc_name") or "")).strip()
+        article_content = normalize_nfc(str(row.get("article_content") or "")).strip()
+        if not doc_name or not article_content:
+            continue
+        if (
+            max_documents is not None
+            and doc_name not in grouped_articles
+            and len(grouped_articles) >= max_documents
+        ):
+            continue
+        grouped_articles.setdefault(doc_name, []).append(
+            _extract_article_heading_and_body(article_content)
+        )
+        if doc_name not in doc_types:
+            doc_types[doc_name] = normalize_nfc(str(row.get("doc_type_name") or "")).strip()
+
+    documents: list[ParsedDoclingDocument] = []
+    seen_ids: set[str] = set()
+    for idx, (doc_name, articles) in enumerate(grouped_articles.items(), start=1):
+        id_match = _DOC_IDENTITY_RE.search(doc_name)
+        doc_identity = id_match.group(0) if id_match else ""
+        doc_type = doc_types.get(doc_name, "")
+
+        lines: list[str] = [f"# {doc_name}"]
+        meta_parts: list[str] = []
+        if doc_type:
+            meta_parts.append(f"Loại văn bản: {doc_type}")
+        if doc_identity:
+            meta_parts.append(f"Số hiệu: {doc_identity}")
+        if meta_parts:
+            lines.append(" | ".join(meta_parts))
+
+        for heading, body in articles:
+            if heading:
+                lines.append(_format_heading_line("###", heading, fallback_prefix="Điều"))
+            if body:
+                lines.append(body)
+
+        markdown_text = normalize_nfc("\n\n".join(lines))
+        base_id = _sanitize_doc_id(doc_identity, f"doc_{idx:04d}").replace("vlsp_", "law_", 1)
+        doc_id = base_id if base_id not in seen_ids else f"{base_id}_{idx}"
+        seen_ids.add(doc_id)
+        source_uri = f"hf://{repo_id}/{doc_id}" if repo_id else f"law://{doc_id}"
+
+        if parser is not None:
+            parsed = parser.parse_markdown_text(
+                markdown_text,
+                doc_id=doc_id,
+                title=doc_name,
+                source_path=source_uri,
+            )
+        else:
+            parsed = DoclingDocumentParser._assemble_document(
+                doc_id=doc_id,
+                raw_pages=[(1, markdown_text)],
+                source_path=source_uri,
+                parser_backend="markdown_native",
+                title_override=doc_name,
+            )
+        documents.append(parsed)
+
+    return documents
+
+
 def parse_vlsp_legal_corpus_row(
     row: Mapping[str, Any],
     *,
@@ -361,15 +474,15 @@ def parse_vlsp_legal_corpus_row(
     deprecated_doc_ids: set[str] | None = None,
     repo_id: str | None = None,
 ) -> ParsedDoclingDocument | None:
-    """Chuyển một văn bản từ `longstnguyen/vlsp2025-legal-corpus` thành `ParsedDoclingDocument`.
+    """Chuyển một văn bản luật (`thangvip/vietnamese-legal-qa` hoặc `vlsp2025-legal-corpus`).
 
-    Bảo toàn phân cấp `Chương > Điều > Khoản` theo schema thực tế của HF:
-    `metadata.{Id, DocIdentity, DocName, IssueDate, OrganName, Deprecated}` +
-    `chunks[{chương, điều, nội dung}]`.
-
-    Lưu ý: Nếu `skip_deprecated=True` và truyền `deprecated_doc_ids`, chỉ bỏ qua văn bản có
-    `DocIdentity` nằm trong tập đã bị bãi bỏ để tránh lọc nhầm văn bản mới liệt kê luật cũ.
+    Bảo toàn phân cấp `Chương > Điều > Khoản` theo schema thực tế của HF.
     """
+    if "article_content" in row and "doc_name" in row:
+        docs = group_thangvip_articles_to_documents(
+            [row], parser=parser, repo_id=repo_id, max_documents=1
+        )
+        return docs[0] if docs else None
     meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
     raw_id = meta.get("Id", row.get("id", "unknown"))
     doc_identity = normalize_nfc(str(meta.get("DocIdentity") or "")).strip()
@@ -503,10 +616,34 @@ def iter_vlsp_legal_corpus(
         streaming=use_streaming,
     )
     parser = DoclingDocumentParser(cfg.rag.docling)
+    row_iter = iter(rows)
+    first_row = next(row_iter, None)
+    if first_row is None:
+        return
+
+    # Tự nhận diện định dạng `thangvip/vietnamese-legal-qa` (gom các điều luật cùng văn bản)
+    if "article_content" in first_row and "doc_name" in first_row:
+
+        def _chain_rows() -> Iterator[Mapping[str, Any]]:
+            yield first_row
+            yield from row_iter
+
+        yield from group_thangvip_articles_to_documents(
+            _chain_rows(),
+            parser=parser,
+            repo_id=resolved_repo,
+            max_documents=limit,
+        )
+        return
+
     seen_ids: set[str] = set()
     emitted = 0
 
-    for idx, row in enumerate(rows):
+    def _vlsp_rows() -> Iterator[Mapping[str, Any]]:
+        yield first_row
+        yield from row_iter
+
+    for idx, row in enumerate(_vlsp_rows()):
         parsed = parse_vlsp_legal_corpus_row(
             row,
             parser=parser,
@@ -645,6 +782,49 @@ def parse_vlsp_qa_row(
     )
 
 
+def parse_thangvip_qa_row(
+    row: Mapping[str, Any],
+    *,
+    row_index: int = 0,
+) -> list[VLSP2025QASample]:
+    """Tách danh sách `generated_qa_pairs` từ một điều luật của `thangvip/vietnamese-legal-qa`."""
+    raw_pairs = row.get("generated_qa_pairs")
+    if not isinstance(raw_pairs, Sequence) or isinstance(raw_pairs, (str, bytes)):
+        return []
+
+    doc_name = normalize_nfc(str(row.get("doc_name") or "")).strip()
+    article_content = normalize_nfc(str(row.get("article_content") or "")).strip()
+    heading, _ = _extract_article_heading_and_body(article_content)
+    base_refs = extract_vietnamese_legal_refs(f"{doc_name}\n{heading}")
+
+    out: list[VLSP2025QASample] = []
+    for p_idx, pair in enumerate(raw_pairs):
+        if not isinstance(pair, Mapping):
+            continue
+        question = normalize_nfc(str(pair.get("question") or "")).strip()
+        answer = normalize_nfc(str(pair.get("answer") or "")).strip()
+        if not question or not answer:
+            continue
+        refs = list(base_refs)
+        for ref in extract_vietnamese_legal_refs(f"{question}\n{answer}"):
+            if ref not in refs:
+                refs.append(ref)
+        out.append(
+            VLSP2025QASample(
+                sample_id=f"law_qa_{row_index:05d}_{p_idx:02d}",
+                system_prompt="",
+                question=question,
+                answer=answer,
+                cited_law_refs=refs,
+                messages=[
+                    {"role": "user", "content": question},
+                    {"role": "assistant", "content": answer},
+                ],
+            )
+        )
+    return out
+
+
 def load_vlsp_qa_non_reasoning(
     cfg: AppConfig,
     *,
@@ -652,7 +832,7 @@ def load_vlsp_qa_non_reasoning(
     streaming: bool = False,
     repo_id: str | None = None,
 ) -> list[VLSP2025QASample]:
-    """Tải tập `longstnguyen/vlsp2025-qa-non-reasoning` và chuẩn hóa Unicode NFC."""
+    """Tải tập QA pháp luật (`thangvip/vietnamese-legal-qa` hoặc `vlsp2025-qa-non-reasoning`)."""
     ds_cfg = cfg.base.datasets.legal_qa
     resolved_repo = repo_id or ds_cfg.hf_repo_id
     rows = _load_hf_dataset_lazy(
@@ -664,6 +844,15 @@ def load_vlsp_qa_non_reasoning(
     )
     samples: list[VLSP2025QASample] = []
     for idx, row in enumerate(rows):
+        if isinstance(row.get("generated_qa_pairs"), Sequence) and not isinstance(
+            row.get("generated_qa_pairs"), (str, bytes)
+        ):
+            for item in parse_thangvip_qa_row(row, row_index=idx):
+                samples.append(item)
+                if max_samples is not None and len(samples) >= max_samples:
+                    return samples
+            continue
+
         parsed = parse_vlsp_qa_row(row, index=idx)
         if parsed is None:
             continue
@@ -765,3 +954,170 @@ def vlsp_samples_to_rag_eval_cases(
         if max_cases is not None and len(cases) >= max_cases:
             break
     return cases
+
+
+# ---------------------------------------------------------------------------
+# 4. Milestone 3–5: Adapter công khai `NamSyntax/Vietnamese-Legal-QA-RAG`
+# ---------------------------------------------------------------------------
+
+
+def parse_namsyntax_rag_row(
+    row: Mapping[str, Any],
+    *,
+    index: int = 0,
+) -> LegalRAGBenchmarkSample | None:
+    """Chuyển 1 dòng `NamSyntax/Vietnamese-Legal-QA-RAG` thành `LegalRAGBenchmarkSample` NFC."""
+    question = normalize_nfc(str(row.get("question") or "")).strip()
+    if not question:
+        return None
+
+    raw_ctx = row.get("ground_truth_context") or row.get("ground_truth_contexts") or []
+    if isinstance(raw_ctx, str):
+        contexts = [normalize_nfc(raw_ctx).strip()] if raw_ctx.strip() else []
+    elif isinstance(raw_ctx, Sequence):
+        contexts = [normalize_nfc(str(c)).strip() for c in raw_ctx if str(c).strip()]
+    else:
+        contexts = []
+
+    answer = normalize_nfc(str(row.get("ground_truth_answer") or "")).strip()
+    raw_type = normalize_nfc(str(row.get("question_type") or "factoid")).strip().lower()
+    if raw_type not in {"factoid", "multi-hop", "unanswerable"}:
+        raw_type = "unanswerable" if "không đề cập" in answer.lower() else "factoid"
+
+    is_unanswerable = raw_type == "unanswerable" or answer.lower() in {
+        "tài liệu không đề cập",
+        "không đề cập",
+        "không có thông tin",
+    }
+    raw_id = str(row.get("sample_id") or row.get("id") or f"legal_rag_{index:04d}")
+    return LegalRAGBenchmarkSample(
+        sample_id=raw_id,
+        question=question,
+        ground_truth_contexts=contexts,
+        ground_truth_answer="" if is_unanswerable else answer,
+        question_type=raw_type,  # type: ignore[arg-type]
+        is_unanswerable=is_unanswerable,
+    )
+
+
+def load_legal_rag_benchmark(
+    cfg: AppConfig,
+    *,
+    max_samples: int | None = None,
+    repo_id: str | None = None,
+) -> list[LegalRAGBenchmarkSample]:
+    """Tải bộ benchmark RAG 3 nhánh (`factoid` / `multi-hop` / `unanswerable`) công khai."""
+    bench_cfg = cfg.base.datasets.rag_benchmark
+    resolved_repo = repo_id or bench_cfg.hf_repo_id
+    limit = bench_cfg.max_samples if max_samples is None else max_samples
+    rows = _load_hf_dataset_lazy(
+        resolved_repo,
+        split=bench_cfg.split,
+        cfg=cfg,
+        gated=bench_cfg.gated,
+        streaming=False,
+    )
+    samples: list[LegalRAGBenchmarkSample] = []
+    for idx, row in enumerate(rows):
+        parsed = parse_namsyntax_rag_row(row, index=idx)
+        if parsed is None:
+            continue
+        samples.append(parsed)
+        if limit is not None and len(samples) >= limit:
+            break
+    return samples
+
+
+def save_legal_rag_benchmark_jsonl(
+    samples: Sequence[LegalRAGBenchmarkSample],
+    output_path: Path,
+) -> Path:
+    """Lưu bộ benchmark RAG pháp luật ra JSONL UTF-8 NFC."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as fh:
+        for sample in samples:
+            fh.write(json.dumps(sample.model_dump(mode="json"), ensure_ascii=False) + "\n")
+    return output_path
+
+
+def load_legal_rag_benchmark_jsonl(
+    jsonl_path: Path,
+    *,
+    max_samples: int | None = None,
+) -> list[LegalRAGBenchmarkSample]:
+    """Đọc lại bộ benchmark RAG pháp luật từ tệp JSONL cục bộ."""
+    if not jsonl_path.is_file():
+        raise FileNotFoundError(f"Không tìm thấy tệp benchmark RAG JSONL: {jsonl_path}")
+    samples: list[LegalRAGBenchmarkSample] = []
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            samples.append(LegalRAGBenchmarkSample.model_validate(json.loads(stripped)))
+            if max_samples is not None and len(samples) >= max_samples:
+                break
+    return samples
+
+
+def build_namsyntax_corpus_and_cases(
+    samples: Sequence[LegalRAGBenchmarkSample],
+    *,
+    parser: DoclingDocumentParser | None = None,
+    repo_id: str | None = None,
+) -> tuple[
+    list[ParsedDoclingDocument],
+    list[Combo1RetrievalBenchmarkCase],
+    list[Combo1RAGEvalCase],
+]:
+    """Khử trùng lặp ngữ cảnh pháp luật thành kho tài liệu và tạo cặp ca đánh giá M3 & M4."""
+    ctx_to_doc_id: dict[str, str] = {}
+    documents: list[ParsedDoclingDocument] = []
+
+    for sample in samples:
+        for ctx_text in sample.ground_truth_contexts:
+            clean = normalize_nfc(ctx_text).strip()
+            if not clean or clean in ctx_to_doc_id:
+                continue
+            doc_id = f"legal_rag_ctx_{len(documents) + 1:04d}"
+            ctx_to_doc_id[clean] = doc_id
+            title = f"Ngữ cảnh pháp luật #{len(documents) + 1:04d}"
+            md_text = normalize_nfc(f"# {title}\n\n{clean}")
+            source_uri = f"hf://{repo_id}/{doc_id}" if repo_id else f"rag_bench://{doc_id}"
+            if parser is not None:
+                parsed = parser.parse_markdown_text(
+                    md_text, doc_id=doc_id, title=title, source_path=source_uri
+                )
+            else:
+                parsed = DoclingDocumentParser._assemble_document(
+                    doc_id=doc_id,
+                    raw_pages=[(1, md_text)],
+                    source_path=source_uri,
+                    parser_backend="markdown_native",
+                    title_override=title,
+                )
+            documents.append(parsed)
+
+    retrieval_cases: list[Combo1RetrievalBenchmarkCase] = []
+    rag_cases: list[Combo1RAGEvalCase] = []
+    for sample in samples:
+        target_ids = [ctx_to_doc_id[c] for c in sample.ground_truth_contexts if c in ctx_to_doc_id]
+        if not sample.is_unanswerable and target_ids:
+            retrieval_cases.append(
+                Combo1RetrievalBenchmarkCase(
+                    query_id=sample.sample_id,
+                    question=sample.question,
+                    relevant_targets=target_ids,
+                )
+            )
+        rag_cases.append(
+            Combo1RAGEvalCase(
+                sample_id=sample.sample_id,
+                question=sample.question,
+                reference_answer=sample.ground_truth_answer,
+                expected_targets=[] if sample.is_unanswerable else target_ids,
+                is_unanswerable=sample.is_unanswerable,
+            )
+        )
+
+    return documents, retrieval_cases, rag_cases

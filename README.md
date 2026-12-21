@@ -81,13 +81,19 @@ bash scripts/smoke_test.sh --mode testclient
 bash scripts/smoke_test.sh --mode curl --base-url http://localhost:8000
 ```
 
-## Bộ dữ liệu chính thức (khai báo tập trung trong `configs/base.yaml`)
+## Bộ dữ liệu chính thức (khai báo tập trung trong `configs/base.yaml` — Public 100%, không cần `HF_TOKEN`)
 
 | Milestone | Bộ dữ liệu Hugging Face | Quy mô & định dạng | Ghi chú |
 | :--- | :--- | :--- | :--- |
 | **Milestone 2** (Extractive QA) | `taidng/UIT-ViQuAD2.0` | `train` 28.454 · `validation` 3.814 · `test` 7.301 (có `is_impossible` + `plausible_answers`) | Công khai, nạp trực tiếp bằng `--use-hf-dataset` |
-| **Milestone 3 & 5** (Legal RAG Corpus) | `longstnguyen/vlsp2025-legal-corpus` | 56.810 văn bản pháp luật Việt Nam có sẵn cấu trúc `Chương > Điều > Nội dung` + metadata số hiệu | Gated (`auto`): chấp thuận điều khoản trên HF & đặt `HF_TOKEN` |
-| **Milestone 3–5** (QLoRA SFT & RAG Eval) | `longstnguyen/vlsp2025-qa-non-reasoning` | 29.992 mẫu hỏi đáp pháp luật định dạng ChatML (`text`), tự động tách xác định `train`/`val`/`test` theo `seed=42` | Gated (`auto`): chấp thuận điều khoản trên HF & đặt `HF_TOKEN` |
+| **Milestone 3–5** (Legal Corpus & QLoRA QA) | `thangvip/vietnamese-legal-qa` | `9.715` điều luật có số hiệu (`54/2024/QH15`, ...) + `~29.000` cặp QA gắn trực tiếp điều luật (`20.5 MB`) | Công khai (`gated: false`), tự gom văn bản & tách xác định `train`/`val`/`test` *(vẫn tương thích ngược với `longstnguyen/vlsp2025-*` khi bật trong `base.yaml`)* |
+| **Milestone 3–4** (3-Branch Smart Router Benchmark) | `NamSyntax/Vietnamese-Legal-QA-RAG` | `420` mẫu pháp luật chia sẵn 3 nhánh **`factoid` / `multi-hop` / `unanswerable`** (`0.12 MB`) | Công khai (`gated: false`), chạy ngay bằng `python -m src.evaluation.rag_eval --source rag_benchmark` |
+
+Tải trọn bộ dữ liệu về máy cục bộ (`data/raw/`, được `.gitignore` cách ly khỏi Git):
+
+```powershell
+uv run python scripts/download_datasets.py --datasets all
+```
 
 ## Huấn luyện & Lập chỉ mục trên Google Colab GPU (chạy 1 chạm `Run All`)
 

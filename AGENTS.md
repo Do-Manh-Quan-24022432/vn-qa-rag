@@ -10,10 +10,10 @@ Dự án tách bạch rõ ràng giữa **phát triển/kiểm thử/demo cục b
 - `data/`:
   - `data/raw/` & `data/processed/`: Dữ liệu thô, SQLite Parent Docstore (`docstore.db`), BM25 JSON, Qdrant local (bị ignore bởi Git).
   - `data/tiny/`: Tập mẫu siêu nhỏ được commit trong Git (`viquad_tiny.json` + `quy_che_dao_tao_mau.md`) phục vụ Unit, Overfit-1-Batch & Smoke Test.
-  - **3 bộ dữ liệu chuẩn trên Hugging Face Hub** (khai báo trong `configs/base.yaml`):
-    1. `taidng/UIT-ViQuAD2.0` (Milestone 2 Extractive QA).
-    2. `longstnguyen/vlsp2025-legal-corpus` (Milestone 3 & 5 Legal Corpus, gated — yêu cầu `HF_TOKEN`).
-    3. `longstnguyen/vlsp2025-qa-non-reasoning` (Milestone 3–5 Legal QA & QLoRA SFT, gated — yêu cầu `HF_TOKEN`).
+  - **Bộ dữ liệu chuẩn trên Hugging Face Hub** (khai báo trong `configs/base.yaml`, mặc định **Combo Public không cần `HF_TOKEN`**, vẫn tương thích ngược VLSP 2025):
+    1. `taidng/UIT-ViQuAD2.0` (Milestone 2 Extractive QA, public).
+    2. `thangvip/vietnamese-legal-qa` (Milestone 3–5 Legal Corpus 9.715 điều luật + ~29k cặp QA, public; tương thích ngược `longstnguyen/vlsp2025-*`).
+    3. `NamSyntax/Vietnamese-Legal-QA-RAG` (Milestone 3–4 Benchmark 420 mẫu 3 nhánh `factoid`/`multi-hop`/`unanswerable`, public).
 - `src/`: Mã nguồn lõi thuần Python dùng chung cho Local, Docker và Colab:
   - `src/config.py`: Nạp cấu hình hợp nhất từ `configs/*.yaml` + `.env` qua `pydantic-settings`, xuất `config_hash` SHA-256.
   - `src/ingestion/`: Chuẩn hóa Unicode NFC, tách từ thống nhất (`text_norm.py`), Docling parser giữ nguyên bảng biểu, phân cấp pháp luật Việt Nam 7 tầng (`Phần > Chương > Mục > Tiểu mục > Điều > Khoản > Điểm` + `Phụ lục`), Parent-Child chunking + SQLite Parent Docstore, và HF dataset adapters (`hf_datasets.py`, `build_vlsp_index.py`).

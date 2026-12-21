@@ -30,20 +30,26 @@ datasets:
     offset_repair_window: 24
     gated: false
   legal_corpus:
-    hf_repo_id: "longstnguyen/vlsp2025-legal-corpus"
+    hf_repo_id: "thangvip/vietnamese-legal-qa" # Công khai (9.715 điều luật + ~29k QA); đổi về longstnguyen/vlsp2025-legal-corpus nếu dùng VLSP gated
     split: "train"
-    max_documents: 500 # đặt null trên Colab A100/server để nạp toàn bộ 56,810 văn bản luật
+    max_documents: 300 # đặt null để nạp toàn bộ văn bản luật
     skip_deprecated: false
     export_jsonl_path: "data/processed/vlsp_legal_docs.jsonl"
-    gated: true
+    gated: false
   legal_qa:
-    hf_repo_id: "longstnguyen/vlsp2025-qa-non-reasoning"
+    hf_repo_id: "thangvip/vietnamese-legal-qa" # Công khai (~29k cặp QA gắn điều luật); vẫn hỗ trợ longstnguyen/vlsp2025-qa-non-reasoning
     split: "train"
     val_ratio: 0.05
     test_ratio: 0.05
     max_train_samples: null
     max_eval_samples: 200
-    gated: true
+    gated: false
+  rag_benchmark:
+    hf_repo_id: "NamSyntax/Vietnamese-Legal-QA-RAG" # Công khai (420 mẫu factoid / multi-hop / unanswerable cho Cascade Smart Router)
+    split: "train"
+    max_samples: null
+    export_jsonl_path: "data/processed/legal_rag_benchmark.jsonl"
+    gated: false
 
 server:
   api_base_url: "http://localhost:8000"

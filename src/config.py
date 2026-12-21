@@ -72,20 +72,20 @@ class ExtractiveDatasetConfig(BaseModel):
 
 
 class LegalCorpusDatasetConfig(BaseModel):
-    """Cấu hình kho văn bản luật VLSP 2025 (`longstnguyen/vlsp2025-legal-corpus`)."""
+    """Cấu hình kho văn bản luật (mặc định `thangvip/vietnamese-legal-qa` public hoặc VLSP 2025)."""
 
     model_config = ConfigDict(extra="forbid")
 
     hf_repo_id: str = Field(min_length=1)
     split: str = "train"
-    max_documents: int | None = Field(default=500, ge=1)
+    max_documents: int | None = Field(default=300, ge=1)
     skip_deprecated: bool = False
     export_jsonl_path: str = "data/processed/vlsp_legal_docs.jsonl"
-    gated: bool = True
+    gated: bool = False
 
 
 class LegalQADatasetConfig(BaseModel):
-    """Cấu hình tập QA pháp luật VLSP 2025 (`longstnguyen/vlsp2025-qa-non-reasoning`)."""
+    """Cấu hình tập QA pháp luật (mặc định `thangvip/vietnamese-legal-qa` public hoặc VLSP 2025)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -95,13 +95,25 @@ class LegalQADatasetConfig(BaseModel):
     test_ratio: float = Field(default=0.05, gt=0.0, lt=0.5)
     max_train_samples: int | None = Field(default=None, ge=1)
     max_eval_samples: int | None = Field(default=200, ge=1)
-    gated: bool = True
+    gated: bool = False
 
     @model_validator(mode="after")
     def validate_split_ratios(self) -> LegalQADatasetConfig:
         if self.val_ratio + self.test_ratio >= 0.8:
             raise ValueError("Tổng val_ratio và test_ratio phải nhỏ hơn 0.8.")
         return self
+
+
+class RAGBenchmarkDatasetConfig(BaseModel):
+    """Cấu hình bộ benchmark RAG pháp luật 3 nhánh (`NamSyntax/Vietnamese-Legal-QA-RAG`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hf_repo_id: str = Field(min_length=1)
+    split: str = "train"
+    max_samples: int | None = Field(default=None, ge=1)
+    export_jsonl_path: str = "data/processed/legal_rag_benchmark.jsonl"
+    gated: bool = False
 
 
 class DatasetsConfig(BaseModel):
@@ -112,6 +124,11 @@ class DatasetsConfig(BaseModel):
     extractive: ExtractiveDatasetConfig
     legal_corpus: LegalCorpusDatasetConfig
     legal_qa: LegalQADatasetConfig
+    rag_benchmark: RAGBenchmarkDatasetConfig = Field(
+        default_factory=lambda: RAGBenchmarkDatasetConfig(
+            hf_repo_id="NamSyntax/Vietnamese-Legal-QA-RAG"
+        )
+    )
 
 
 class ServerConfig(BaseModel):

@@ -10,6 +10,7 @@ import pytest
 
 from app.service import QAService
 from src.config import load_config
+from src.evaluation.rag_eval import run_rag_benchmark_eval
 from src.evaluation.retrieval_eval import run_combo1_retrieval_benchmark
 from src.extractive.dataset import load_viquad2_examples
 from src.extractive.trainer import build_arg_parser as build_extractive_parser
@@ -21,12 +22,16 @@ from src.generation.qlora_train import (
 )
 from src.ingestion.build_vlsp_index import build_vlsp_combo1_index
 from src.ingestion.hf_datasets import (
+    build_namsyntax_corpus_and_cases,
     export_viquad2_to_squad_json,
     extract_vietnamese_legal_refs,
+    group_thangvip_articles_to_documents,
     load_vlsp_legal_corpus,
     load_vlsp_qa_non_reasoning,
     parse_chatml_text,
     parse_hf_viquad2_row,
+    parse_namsyntax_rag_row,
+    parse_thangvip_qa_row,
     parse_vlsp_legal_corpus_row,
     parse_vlsp_qa_row,
     split_vlsp_qa_deterministic,
@@ -46,11 +51,14 @@ def test_dataset_configs_loaded_from_base_yaml(configs_dir: Path, project_root: 
     assert ds.extractive.test_split == "test"
     assert ds.extractive.gated is False
 
-    assert ds.legal_corpus.hf_repo_id == "longstnguyen/vlsp2025-legal-corpus"
-    assert ds.legal_corpus.gated is True
+    assert ds.legal_corpus.hf_repo_id == "thangvip/vietnamese-legal-qa"
+    assert ds.legal_corpus.gated is False
 
-    assert ds.legal_qa.hf_repo_id == "longstnguyen/vlsp2025-qa-non-reasoning"
-    assert ds.legal_qa.gated is True
+    assert ds.legal_qa.hf_repo_id == "thangvip/vietnamese-legal-qa"
+    assert ds.legal_qa.gated is False
+
+    assert ds.rag_benchmark.hf_repo_id == "NamSyntax/Vietnamese-Legal-QA-RAG"
+    assert ds.rag_benchmark.gated is False
 
 
 def test_viquad2_hf_sequence_adapter_nfc_repair_and_roundtrip(tmp_path: Path) -> None:
@@ -313,12 +321,36 @@ def test_gated_vlsp_datasets_fail_fast_without_hf_token_and_cli_flags(
 ) -> None:
     monkeypatch.delenv("HF_TOKEN", raising=False)
     cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+    gated_cfg = cfg.model_copy(
+        update={
+            "base": cfg.base.model_copy(
+                update={
+                    "datasets": cfg.base.datasets.model_copy(
+                        update={
+                            "legal_corpus": cfg.base.datasets.legal_corpus.model_copy(
+                                update={
+                                    "hf_repo_id": "longstnguyen/vlsp2025-legal-corpus",
+                                    "gated": True,
+                                }
+                            ),
+                            "legal_qa": cfg.base.datasets.legal_qa.model_copy(
+                                update={
+                                    "hf_repo_id": "longstnguyen/vlsp2025-qa-non-reasoning",
+                                    "gated": True,
+                                }
+                            ),
+                        }
+                    )
+                }
+            )
+        }
+    )
 
     with pytest.raises(RuntimeError, match=r"gated.*vlsp2025-legal-corpus"):
-        load_vlsp_legal_corpus(cfg, max_documents=5)
+        load_vlsp_legal_corpus(gated_cfg, max_documents=5)
 
     with pytest.raises(RuntimeError, match=r"gated.*vlsp2025-qa-non-reasoning"):
-        load_vlsp_qa_non_reasoning(cfg, max_samples=5)
+        load_vlsp_qa_non_reasoning(gated_cfg, max_samples=5)
 
     ext_args = build_extractive_parser().parse_args(
         ["--mode", "train", "--use-hf-dataset", "--eval-split", "test"]
@@ -331,3 +363,108 @@ def test_gated_vlsp_datasets_fail_fast_without_hf_token_and_cli_flags(
     )
     assert qlora_args.dataset_source == "vlsp_qa_hf"
     assert qlora_args.max_samples == 500
+
+
+def test_public_combo_thangvip_and_namsyntax_end_to_end(
+    configs_dir: Path,
+    project_root: Path,
+    tmp_path: Path,
+) -> None:
+    cfg = load_config(configs_dir, project_root=project_root, use_env_overrides=False)
+
+    # 1. Gom điều luật & tách QA từ `thangvip/vietnamese-legal-qa`
+    thangvip_rows = [
+        {
+            "doc_name": "Luật Địa chất và Khoáng sản của Quốc hội, số 54/2024/QH15",
+            "doc_type_name": "Luật",
+            "article_content": (
+                "Điều 5. Nguyên tắc hội nhập và hợp tác quốc tế\n\n"
+                "1. Hoạt động hợp tác quốc tế được thực hiện trong nghiên cứu địa chất."
+            ),
+            "generated_qa_pairs": [
+                {
+                    "question": "Theo Điều 5 Luật 54/2024/QH15, hợp tác quốc tế thực hiện ở đâu?",
+                    "answer": "Theo Khoản 1 Điều 5, thực hiện trong nghiên cứu địa chất.",
+                    "difficulty": "easy",
+                    "question_type": "factual",
+                }
+            ],
+        },
+        {
+            "doc_name": "Luật Địa chất và Khoáng sản của Quốc hội, số 54/2024/QH15",
+            "doc_type_name": "Luật",
+            "article_content": (
+                "Điều 6. Trách nhiệm quản lý nhà nước\n\n"
+                "1. Chính phủ thống nhất quản lý nhà nước về địa chất và khoáng sản."
+            ),
+            "generated_qa_pairs": [],
+        },
+    ]
+    grouped_docs = group_thangvip_articles_to_documents(
+        thangvip_rows, repo_id="thangvip/vietnamese-legal-qa"
+    )
+    assert len(grouped_docs) == 1
+    assert grouped_docs[0].doc_id == "law_54_2024_QH15"
+    assert "### Điều 5." in grouped_docs[0].markdown_content
+    assert "### Điều 6." in grouped_docs[0].markdown_content
+
+    qa_items = parse_thangvip_qa_row(thangvip_rows[0], row_index=0)
+    assert len(qa_items) == 1
+    assert "54/2024/QH15" in qa_items[0].cited_law_refs
+    assert "Điều 5" in qa_items[0].cited_law_refs
+
+    # 2. Adapter `NamSyntax/Vietnamese-Legal-QA-RAG` 3 nhánh + `run_rag_benchmark_eval`
+    ns_rows = [
+        {
+            "question": "Thời hạn cấp giấy phép môi trường tối đa là bao nhiêu ngày?",
+            "ground_truth_context": [
+                "Thời hạn cấp giấy phép môi trường không quá 45 ngày "
+                "đối với dự án thuộc thẩm quyền Bộ."
+            ],
+            "ground_truth_answer": "Không quá 45 ngày.",
+            "question_type": "factoid",
+        },
+        {
+            "question": "So sánh quy chuẩn kỹ thuật môi trường và tiêu chuẩn môi trường?",
+            "ground_truth_context": [
+                "Quy chuẩn kỹ thuật môi trường là quy định bắt buộc áp dụng.",
+                "Tiêu chuẩn môi trường là quy định tự nguyện áp dụng.",
+            ],
+            "ground_truth_answer": "Quy chuẩn bắt buộc áp dụng, tiêu chuẩn tự nguyện áp dụng.",
+            "question_type": "multi-hop",
+        },
+        {
+            "question": "Mức phạt tiền khi không có giấy phép nhập khẩu phế liệu là bao nhiêu?",
+            "ground_truth_context": [
+                "Thời hạn cấp giấy phép môi trường không quá 45 ngày "
+                "đối với dự án thuộc thẩm quyền Bộ."
+            ],
+            "ground_truth_answer": "Tài liệu không đề cập",
+            "question_type": "unanswerable",
+        },
+    ]
+    parsed_bench = [
+        s
+        for idx, r in enumerate(ns_rows)
+        if (s := parse_namsyntax_rag_row(r, index=idx)) is not None
+    ]
+    assert [s.question_type for s in parsed_bench] == ["factoid", "multi-hop", "unanswerable"]
+    assert parsed_bench[2].is_unanswerable is True
+
+    docs, ret_cases, rag_cases = build_namsyntax_corpus_and_cases(parsed_bench)
+    # 3 context duy nhất (ngữ cảnh lặp ở mẫu unanswerable được khử trùng)
+    assert len(docs) == 3
+    assert len(ret_cases) == 2
+    assert len(rag_cases) == 3
+
+    report, md_path = run_rag_benchmark_eval(
+        cfg,
+        benchmark_samples=parsed_bench,
+        embedder_backend="mock",
+        reranker_backend="mock",
+        output_dir=tmp_path / "rag_bench_out",
+    )
+    assert report.num_samples == 3
+    assert report.hallucination_rate == 0.0
+    assert report.abstention_accuracy == 1.0
+    assert md_path.is_file()

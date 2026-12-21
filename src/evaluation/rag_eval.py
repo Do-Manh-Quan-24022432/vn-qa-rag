@@ -1090,6 +1090,123 @@ def run_vlsp_rag_eval(
         docstore.close()
 
 
+def run_rag_benchmark_eval(
+    cfg: AppConfig | None = None,
+    *,
+    dataset_path: Path | None = None,
+    extractive_checkpoint: Path | str | None = None,
+    max_cases: int | None = None,
+    mode: RouterMode = "auto_router",
+    use_ragas: bool = False,
+    output_dir: Path | None = None,
+    embedder_backend: Literal["auto", "mock", "bge_m3"] = "auto",
+    reranker_backend: Literal["auto", "mock", "bge_reranker"] = "auto",
+    device: str | None = None,
+    benchmark_samples: Sequence[Any] | None = None,
+    llm_client: AsyncLLMClientProtocol | None = None,
+    extractive_reader: ExtractiveReaderProtocol | None = None,
+) -> tuple[Combo1RAGEvalReport, Path]:
+    """Chạy benchmark M4 trực tiếp trên bộ 3 nhánh (`factoid` / `multi-hop` / `unanswerable`)."""
+    from src.ingestion.hf_datasets import (
+        build_namsyntax_corpus_and_cases,
+        load_legal_rag_benchmark,
+        load_legal_rag_benchmark_jsonl,
+    )
+
+    active_cfg = cfg or load_config()
+    segmenter = create_word_segmenter(active_cfg.base.nlp, project_root=active_cfg.project_root)
+
+    if benchmark_samples is not None:
+        samples = list(benchmark_samples)[:max_cases] if max_cases else list(benchmark_samples)
+    elif dataset_path is not None and dataset_path.is_file():
+        samples = load_legal_rag_benchmark_jsonl(dataset_path, max_samples=max_cases)
+    else:
+        local_raw = (
+            active_cfg.resolve_path(active_cfg.base.paths.data_raw_dir)
+            / "namsyntax_legal_rag"
+            / "legal_rag_benchmark.jsonl"
+        )
+        if local_raw.is_file():
+            samples = load_legal_rag_benchmark_jsonl(local_raw, max_samples=max_cases)
+        else:
+            samples = load_legal_rag_benchmark(active_cfg, max_samples=max_cases)
+
+    if not samples:
+        raise ValueError("Không có mẫu benchmark RAG pháp luật nào hợp lệ.")
+
+    parser = DoclingDocumentParser(active_cfg.rag.docling)
+    documents, _, rag_cases = build_namsyntax_corpus_and_cases(
+        samples,
+        parser=parser,
+        repo_id=active_cfg.base.datasets.rag_benchmark.hf_repo_id,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vn_qa_rag_bench_") as tmp_dir:
+        docstore = SQLiteParentDocstore(Path(tmp_dir) / "docstore.db")
+        embedder, store, reranker = _resolve_eval_backends(
+            active_cfg,
+            segmenter=segmenter,
+            embedder_backend=embedder_backend,
+            reranker_backend=reranker_backend,
+            qdrant_backend="memory",
+            qdrant_local_path=None,
+            device=device,
+        )
+        try:
+            chunker = ParentChildChunker(active_cfg.rag.chunking, docstore=docstore)
+            chunked_docs = [chunker.chunk(doc) for doc in documents]
+            retriever = Combo1HybridRetriever(
+                active_cfg,
+                docstore=docstore,
+                segmenter=segmenter,
+                embedder=embedder,
+                vector_store=store,
+                reranker=reranker,
+            )
+            retriever.index_chunked_documents(chunked_docs)
+            reader = extractive_reader or resolve_default_extractive_reader(
+                active_cfg,
+                segmenter=segmenter,
+                checkpoint_path=extractive_checkpoint,
+                device=device,
+            )
+            client = llm_client or resolve_default_async_llm_client(active_cfg, segmenter=segmenter)
+            grounder = SpanGrounder(
+                active_cfg.generation.generator,
+                active_cfg.generation.span_grounding,
+                segmenter=segmenter,
+                extractive_reader=reader,
+            )
+            router = CascadeSmartRouter(
+                active_cfg,
+                retriever=retriever,
+                llm_client=client,
+                extractive_reader=reader,
+                span_grounder=grounder,
+                segmenter=segmenter,
+            )
+            responses = asyncio.run(_run_router_batch(router, rag_cases, mode=mode))
+            target_dir = output_dir or active_cfg.resolve_path(
+                active_cfg.generation.evaluation.eval_log_dir
+            )
+            report = evaluate_combo1_rag(
+                rag_cases,
+                responses,
+                active_cfg,
+                segmenter=segmenter,
+                output_dir=target_dir,
+                milestone="milestone_4_legal_rag_benchmark",
+                use_ragas=use_ragas,
+            )
+            md_path = _save_rag_markdown_report(report, output_dir=target_dir)
+            return report, md_path
+        finally:
+            store_close = getattr(store, "close", None)
+            if callable(store_close):
+                store_close()
+            docstore.close()
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1100,10 +1217,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config-dir", type=Path, default=None)
     parser.add_argument(
         "--source",
-        choices=("tiny", "vlsp_qa_hf"),
+        choices=("tiny", "rag_benchmark", "vlsp_qa_hf"),
         default="tiny",
-        help="Nguồn câu hỏi đánh giá (`tiny` offline nhanh hoặc `vlsp_qa_hf` trên VLSP 2025).",
+        help=(
+            "Nguồn đánh giá: `tiny` (quy chế mẫu), `rag_benchmark` "
+            "(NamSyntax/Vietnamese-Legal-QA-RAG công khai 3 nhánh), hoặc `vlsp_qa_hf`."
+        ),
     )
+    parser.add_argument("--dataset-path", type=Path, default=None)
     parser.add_argument("--docstore-path", type=Path, default=None)
     parser.add_argument("--bm25-index-path", type=Path, default=None)
     parser.add_argument("--qdrant-local-path", type=Path, default=None)
@@ -1150,6 +1271,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             extractive_checkpoint=args.extractive_checkpoint,
             mode=args.mode,
             use_ragas=args.use_ragas,
+        )
+    elif args.source == "rag_benchmark":
+        report, md_path = run_rag_benchmark_eval(
+            cfg,
+            dataset_path=args.dataset_path,
+            extractive_checkpoint=args.extractive_checkpoint,
+            max_cases=args.max_cases,
+            mode=args.mode,
+            use_ragas=args.use_ragas,
+            output_dir=args.output_dir,
+            embedder_backend=args.embedder,
+            reranker_backend=args.reranker,
+            device=args.device,
         )
     else:
         report, md_path = run_vlsp_rag_eval(
