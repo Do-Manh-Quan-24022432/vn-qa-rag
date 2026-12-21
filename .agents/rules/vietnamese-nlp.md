@@ -1,41 +1,55 @@
 ---
 trigger: model_decision
-description: Quy chuẩn xử lý ngôn ngữ tự nhiên tiếng Việt (Unicode NFC, đồng nhất tách từ pyvi/vncorenlp cho PhoBERT và BM25, ánh xạ offset doc_stride chính xác, và xử lý câu không trả lời được trên UIT-ViQuAD 2.0).
+description: Quy chuẩn xử lý ngôn ngữ tự nhiên & văn bản pháp luật tiếng Việt (Unicode NFC, đồng nhất tách từ pyvi/vncorenlp, offset doc_stride PhoBERT, chống rò rỉ ngưỡng No-Answer UIT-ViQuAD 2.0, phân cấp 7 tầng Phần/Chương/Mục/Tiểu mục/Điều/Khoản/Điểm và số hiệu pháp luật VLSP 2025).
 ---
 
-# Luật Chuyên biệt: Xử lý Ngôn ngữ Tự nhiên Tiếng Việt
+# Luật Chuyên biệt: Xử lý Tiếng Việt & Văn bản Quy phạm Pháp luật
 
-Áp dụng khi làm việc với tiền xử lý văn bản tiếng Việt, tokenization, đánh giá EM/F1, Extractive QA (PhoBERT-v2 / XLM-R), BM25 hoặc bộ dữ liệu UIT-ViQuAD 2.0.
+Áp dụng khi làm việc với tiền xử lý tiếng Việt, tokenization, phân tích văn bản pháp luật/quy chế, đánh giá EM/F1, Extractive QA (PhoBERT-v2 / XLM-R), BM25 hoặc các bộ dữ liệu `taidng/UIT-ViQuAD2.0` và `longstnguyen/vlsp2025-*`.
 
-## 1. Bắt buộc chuẩn hóa Unicode NFC
+## 1. Bắt buộc chuẩn hóa Unicode NFC & Ánh xạ lại Offset NFD -> NFC
 
-- Mọi chuỗi văn bản tiếng Việt (tài liệu đầu vào, câu hỏi, ngữ cảnh, đáp án vàng và dự đoán mô hình) PHẢI đi qua `unicodedata.normalize("NFC", text)` trước khi tách từ, lập chỉ mục, cắt chunk, tìm offset hoặc tính chỉ số EM/F1.
-- Mục đích: Loại bỏ sai lệch mã tổ hợp NFD vs dựng sẵn NFC (ví dụ các ký tự dấu thanh tiếng Việt) gây lệch vị trí ký tự `answer_start` và làm giảm Recall của BM25 cũng như điểm EM.
-- Không sửa đổi nội dung văn bản gốc làm thay đổi độ dài ký tự trước khi tính tọa độ highlight; việc chuẩn hóa NFC được thực hiện một lần ngay khi nạp tài liệu gốc làm nguồn chuẩn duy nhất (Single Source of Truth).
+- Mọi chuỗi tiếng Việt (văn bản luật, tài liệu tải lên, câu hỏi, ngữ cảnh, đáp án vàng, dự đoán, metadata `hierarchy_path`, `doc_id`, `trace_id`) PHẢI đi qua `unicodedata.normalize("NFC", text)` ngay tại biên đầu vào.
+- Khi nạp dữ liệu ngoài (như JSON/Hugging Face) có thể chứa ký tự tổ hợp NFD làm thay đổi độ dài chuỗi, BẮT BUỘC quy đổi chỉ số `answer_start` bằng `remap_char_offset_to_nfc(raw_text, raw_offset)` trước khi cắt chuỗi NFC; nếu chế độ `strict_offset=True` mà lệch biên hoặc lệch văn bản thì phải Fail-Fast ném `ValueError` rõ ngữ cảnh.
+- Không sửa đổi nội dung văn bản gốc sau bước chuẩn hóa NFC để tài liệu NFC đóng vai trò **Single Source of Truth** cho mọi tọa độ `(start_char, end_char)`.
 
-## 2. Đồng nhất bộ tách từ tiếng Việt giữa PhoBERT và BM25
+## 2. Đồng nhất bộ tách từ tiếng Việt giữa PhoBERT, BM25 và Span Grounding
 
-- Phải dùng **một bộ tách từ (word segmenter) thống nhất** qua interface chung (đọc `nlp.word_segmenter` từ `configs/base.yaml`, hỗ trợ `pyvi` mặc định trên Windows/CI và tùy chọn `vncorenlp` khi cần).
-- Cả nhánh **PhoBERT-v2** (vốn được huấn luyện trên văn bản đã ghép âm tiết bằng dấu `_`, ví dụ `học_bổng`, `sinh_viên`) và nhánh **BM25** (truy hồi từ khóa tiếng Việt) PHẢI dùng chung cùng một hàm tách từ & chuẩn hóa để tránh lệch phân phối từ vựng giữa index và query.
-- Đối với mô hình subword không yêu cầu tách từ trước như `xlm-roberta-base`, hành vi bật/tắt tách từ được điều khiển hoàn toàn bởi cờ `use_word_segmentation` trong `configs/extractive.yaml`, không hardcode theo chuỗi tên mô hình.
+- Phải dùng **một bộ tách từ (word segmenter) thống nhất** qua `Protocol` từ `src/ingestion/text_norm.py` (đọc `nlp.word_segmenter` từ `configs/base.yaml`, mặc định `pyvi` và hỗ trợ hook `vncorenlp`).
+- Cả **PhoBERT-v2** (ghép âm tiết bằng dấu `_`, ví dụ `học_bổng`, `văn_bản_quy_phạm_pháp_luật`), **BM25** (`BM25Retriever.load` phải kiểm tra khớp loại segmenter khi nạp index, lệch phải Fail-Fast) và **Span Grounding / Verifier** PHẢI dùng chung bộ tách từ để không lệch phân phối từ vựng.
+- Không tách đứt dấu chấm thập phân hoặc dấu phẩy số học tiếng Việt (`3.60`, `3,60`, `120%`, `450.000`).
 
-## 3. Bảo toàn Offset Mapping chính xác khi trượt cửa sổ (`doc_stride`)
+## 3. Bảo toàn Offset Mapping chính xác qua `doc_stride` & BPE `<unk>`
 
-- Khi văn bản vượt quá `max_length`, phải trượt cửa sổ bằng `doc_stride` (đọc từ `configs/extractive.yaml`) kèm đầy đủ ánh xạ chỉ số ký tự `(char_start, char_end)` về **ngữ cảnh gốc chưa tách từ (đã chuẩn hóa NFC)**.
-- Với PhoBERT-v2 (văn bản đã chèn dấu `_` nối âm tiết trong từ ghép):
-  - Phải xây dựng bảng ánh xạ tường minh giữa vị trí ký tự trong chuỗi đã tách từ và chuỗi gốc chưa tách từ trước khi tokenize BPE.
-  - Phải xử lý an toàn trường hợp văn bản gốc vốn đã chứa dấu `_`, nhiều khoảng trắng liên tiếp, dấu câu dính liền hoặc cụm từ đáp án xuất hiện lặp lại nhiều lần trong cùng đoạn văn.
-  - Đáp án trích xuất cuối cùng PHẢI cắt trực tiếp từ văn bản gốc theo `original_context[char_start:char_end]` để đảm bảo hiển thị tự nhiên (không dính `_`) và highlight chuẩn xác 100% trên giao diện.
-- Bắt buộc có unit test cho các ca biên: đáp án nằm sát ranh giới cửa sổ `doc_stride`, đáp án xuất hiện 2 lần trong context, và văn bản chứa bảng/số liệu tiếng Việt.
+- Khi ngữ cảnh vượt `max_length` (với PhoBERT-v2 bắt buộc `max_length <= 256`), trượt cửa sổ bằng `doc_stride` (đọc từ `configs/extractive.yaml`) kèm ánh xạ 2 chiều chính xác về chuỗi gốc NFC chưa tách từ.
+- Phải xử lý an toàn:
+  - Văn bản gốc vốn đã có dấu `_`, nhiều khoảng trắng liên tiếp, ký tự đặc biệt khiến BPE sinh `<unk>` (dùng cơ chế lookahead token kế tiếp để không nuốt nhầm phần còn lại của câu vào `<unk>`).
+  - Đáp án xuất hiện lặp lại nhiều lần trong cùng đoạn văn hoặc nằm sát ranh giới cửa sổ `doc_stride`.
+- Đáp án trích xuất cuối cùng PHẢI cắt trực tiếp từ `original_context[char_start:char_end]` (không bao giờ trả chuỗi còn dính dấu `_` ghép từ của PhoBERT).
 
-## 4. Xử lý `unanswerable` (No-Answer) theo chuẩn UIT-ViQuAD 2.0
+## 4. Xử lý `unanswerable` (No-Answer) & Chống Rò rỉ Nhãn Tập `test`
 
-- Bảo toàn đầy đủ trường `is_impossible` và danh sách `answers` rỗng (cũng như `plausible_answers` để phân tích lỗi, nhưng tuyệt đối không dùng `plausible_answers` làm nhãn dương khi huấn luyện).
-- Khi huấn luyện Extractive QA:
-  - Mọi mẫu có `is_impossible == True`, hoặc mọi cửa sổ `doc_stride` không chứa trọn vẹn đáp án vàng, đều gán nhãn về vị trí token `CLS` (`start_position = cls_index`, `end_position = cls_index`).
-- Khi suy luận & hậu xử lý:
-  - Tính `null_score = start_logits[cls_index] + end_logits[cls_index]` (lấy giá trị nhỏ nhất qua các cửa sổ của cùng một mẫu theo chuẩn SQuAD v2.0).
-  - Tính điểm chênh lệch `score_diff = null_score - best_non_null_score`. Nếu `score_diff > no_answer_threshold` thì trả về `""` (No-Answer / `is_unanswerable = True`).
-  - Tham số `no_answer_threshold` phải được quét tối ưu trên tập validation bằng `src/extractive/threshold.py` và lưu vào `configs/extractive.yaml`.
-- Khi đánh giá EM/F1 tiếng Việt:
-  - Luôn báo cáo đầy đủ 3 nhóm: `Overall`, `HasAns` (câu trả lời được) và `NoAns` (câu không trả lời được), đồng thời chuẩn hóa dấu câu, chữ thường, khoảng trắng và Unicode NFC đồng nhất.
+- Bảo toàn `is_impossible` và `plausible_answers` (chỉ dùng phân tích lỗi, tuyệt đối không dùng `plausible_answers` làm nhãn dương khi train).
+- Mọi mẫu `is_impossible == True` hoặc cửa sổ `doc_stride` không chứa trọn vẹn đáp án vàng đều gán `start_position = end_position = cls_index`.
+- Khi hậu xử lý logits:
+  - Bắt buộc lọc bỏ các vị trí logit không hữu hạn (`not math.isfinite(val)` như `NaN`, `±inf` do tràn FP16) trước khi xếp hạng ứng viên `start`/`end` và tính `null_score`.
+  - Tính `score_diff = min_null_score - best_non_null_score`; nếu `score_diff > no_answer_threshold` thì trả `""` (`is_unanswerable = True`).
+- **Luật Chống Data Leakage**:
+  - `no_answer_threshold` CHỈ được quét tối ưu trên tập `validation` và xuất ra `{checkpoint_dir}/threshold.json`.
+  - Khi chạy `--mode eval` trên tập `test`, BẮT BUỘC nạp ngưỡng cố định từ `threshold.json` (hoặc `configs/extractive.yaml`); nghiêm cấm tự động tối ưu lại ngưỡng trên nhãn tập `test`.
+- Báo cáo đầy đủ 3 nhóm `Overall`, `HasAns`, `NoAns`.
+
+## 5. Quy chuẩn Văn bản Quy phạm Pháp luật Việt Nam (Luật Ban hành VBQPPL & VLSP 2025)
+
+- **Phân cấp pháp điển 7 tầng + Phụ lục**:
+  - Tầng phân tích cấu trúc (`src/ingestion/parser.py`, `parent_child_chunker.py`, `hf_datasets.py`) phải nhận diện và bảo toàn đúng thứ tự phân cấp chuẩn pháp luật Việt Nam:
+    `Phần` (*Phần thứ nhất*, *Phần I*) `>` `Chương` (*Chương I*, hoặc *Phụ lục I*) `>` `Mục` (*Mục 1*) `>` `Tiểu mục` (*Tiểu mục 1*) `>` `Điều` (*Điều 1*, *Điều 64a*) `>` `Khoản` (*Khoản 1*, hoặc dòng đánh số pháp quy `1. ...`, `2a. ...` nằm trong một `Điều`) `>` `Điểm` (*Điểm a*, *Điểm đ*, hoặc dòng `a) ...`, `đ) ...` nằm trong `Khoản`/`Điều`).
+  - Khi bước sang cấp cao hơn (ví dụ sang `Chương` hoặc `Mục` mới), toàn bộ biến trạng thái của các cấp thấp hơn (`Tiểu mục`, `Điều`, `Khoản`, `Điểm`) phải được reset về `None` để không gán nhầm ngữ cảnh điều khoản cũ.
+- **Nhận diện Số hiệu Văn bản Pháp luật (`DocIdentity`)**:
+  - Phải nhận diện đầy đủ cả hai nhóm số hiệu thực tế trong hệ thống pháp luật Việt Nam:
+    1. Số hiệu có năm ban hành: `61/2024/QH15`, `15/2024/NĐ-CP`, `01/2025/TT-BGDĐT`, `02/2024/TTLT-BCA-BQP`, `45/2024/NQ-UBTVQH15`, `01/2024/NQ-HĐTP`, `03/2023/PL-UBTVQH15` (hậu tố sau dấu `/` thứ hai phải bắt đầu bằng chữ cái `[A-ZĐ]` để không bắt nhầm ngày tháng hay phân số).
+    2. Số hiệu không có năm ở giữa (Văn bản hợp nhất, Quyết định, Chỉ thị, Nghị quyết hành chính): `01/VBHN-VPQH`, `1234/QĐ-TTg`, `108/QĐ-ĐHCN`, `15/CT-TTg`, `88/NQ-CP`.
+  - Khi chuyển `DocIdentity` sang `doc_id` / slug ASCII, bắt buộc chuyển tường minh `Đ -> D`, `đ -> d` trước khi tách dấu Unicode (`15/2024/NĐ-CP` -> `vlsp_15_2024_ND-CP`, không làm mất chữ `D`).
+- **Đối khớp Đích Pháp luật Chống Dương tính Giả**:
+  - Nghiêm cấm dùng phép `in` (substring thô) để chấm điểm truy hồi điều khoản pháp luật (vì `"Điều 1"` sẽ khớp nhầm `"Điều 10"`, `"Điều 15"`, `"Điều 1a"`). Bắt buộc dùng regex biên từ Unicode `(?<![^\W_])...(?![^\W_])`.
+  - Khi câu hỏi/đáp án tham chiếu đúng **1** văn bản luật kèm các `Điều X`, phải ghép nhãn tổ hợp `DocIdentity::Điều X` để bắt buộc hệ thống truy hồi đúng cả văn bản luật lẫn điều khoản. Khi tham chiếu **>= 2** văn bản luật khác nhau trong cùng mẫu, giữ danh sách `DocIdentity` độc lập (không ghép chéo luật đầu cho điều khoản của luật thứ hai).

@@ -2,7 +2,7 @@
 
 Hệ thống Hỏi đáp Tiếng Việt nâng cao kết hợp **Extractive QA** (PhoBERT-v2 / XLM-R có xử lý No-Answer chuẩn UIT-ViQuAD 2.0) và **Hybrid RAG 3 tầng có kiểm chứng** theo kiến trúc **Combo 1 Production**:
 
-- **Ingestion**: Docling (`PDF`/`DOCX`/`Markdown`, giữ nguyên bảng Markdown) + Parent-Child Chunking theo `Chương > Điều > Khoản` lưu Parent Docstore bằng SQLite (`data/processed/docstore.db`).
+- **Ingestion**: Docling (`PDF`/`DOCX`/`Markdown`, giữ nguyên bảng Markdown) + Parent-Child Chunking theo phân cấp pháp luật Việt Nam 7 tầng (`Phần > Chương > Mục > Tiểu mục > Điều > Khoản > Điểm` + `Phụ lục`) lưu Parent Docstore nguyên tử bằng SQLite (`data/processed/docstore.db`).
 - **Retrieval 3 tầng**: Qdrant Dense (`BAAI/bge-m3`) + BM25 tiếng Việt (đồng nhất `pyvi` từ `src/ingestion/text_norm.py`) → RRF (`k=60`) → Cross-Encoder Reranker (`BAAI/bge-reranker-v2-m3`) → Parent Chunk Expansion.
 - **Cascade Smart Router & Span Grounding**: Early Abstention theo ngưỡng Reranker → Fast Path PhoBERT Extractive QA → Fallback LLM streaming (`Groq`/`Gemini`/`OpenAI`/`Ollama`) kèm `SpanGrounder` định vị tọa độ `(start_char, end_char)` trên `raw_text` của Parent Chunk.
 - **Serving & Observability**: FastAPI SSE Streaming 5 event (`status`, `sources`, `token`, `citations`, `done`), Langfuse Tracing bọc 6 bước (`retrieve`, `rerank`, `router`, `extractive_qa`, `llm_generate`, `span_grounding`) tự động no-op khi `LANGFUSE_ENABLED=false`, UI 2 cột tô sáng vàng trích dẫn & Docker Compose trọn gói (`qdrant`, `postgres`, `langfuse`, `api`, `ui`).
@@ -14,15 +14,16 @@ Hệ thống Hỏi đáp Tiếng Việt nâng cao kết hợp **Extractive QA** 
 
 ```text
 vn-qa-rag/
-├── AGENTS.md                           # Luật lõi Antigravity luôn bật
-├── .agents/rules/                      # 3 luật chuyên biệt (vietnamese-nlp, rag-architecture, testing-and-eval)
+├── AGENTS.md                           # Luật lõi Antigravity luôn bật (< 12KB)
+├── .agents/rules/                      # 4 luật chuyên biệt phẳng (vietnamese-nlp, rag-architecture, testing-and-eval, colab-and-deployment)
+├── .github/workflows/ci.yml            # GitHub Actions CI tự động khóa 4 cổng chất lượng
 ├── configs/                            # base.yaml, extractive.yaml, retrieval.yaml, rag.yaml, generation.yaml
 ├── data/tiny/                          # 10 mẫu UIT-ViQuAD 2.0 + quy chế mẫu có 2 bảng Markdown
 ├── src/
 │   ├── config.py                       # Nạp cấu hình hợp nhất pydantic-settings + YAML + config_hash
 │   ├── extractive/                     # dataset (doc_stride + align `_`), model, predictor, threshold, trainer
-│   ├── ingestion/                      # text_norm (NFC + pyvi/vncorenlp), docling_parser, parent_child_chunker (SQLite)
-│   ├── retrieval/                      # bm25_retriever, qdrant_store (bge-m3), hybrid_retriever (RRF + Reranker)
+│   ├── ingestion/                      # text_norm (NFC + pyvi/vncorenlp), docling_parser, parser 7 tầng pháp luật, parent_child_chunker (SQLite)
+│   ├── retrieval/                      # bm25_retriever, qdrant_store (bge-m3), hybrid_retriever (RRF + Sigmoid Reranker)
 │   ├── generation/                     # llm_client (async), prompt_builder, span_grounder, smart_router, qlora_train
 │   ├── observability/                  # tracing.py (Langfuse 6 span + feedback, tự động no-op khi tắt)
 │   └── evaluation/                     # EM/F1 (HasAns/NoAns), retrieval_eval, rag_eval (RAGAS), JSONL logger
@@ -33,8 +34,9 @@ vn-qa-rag/
 │   └── 03_build_vlsp_rag_eval_colab.ipynb # Thin Colab launcher: Index BGE-M3 + Benchmark 4 cấu hình VLSP 2025
 ├── app/                                # FastAPI backend (api.py, service.py), standalone UI (ui.py), static UI
 ├── scripts/smoke_test.sh               # Kiểm thử end-to-end API (hỗ trợ cả TestClient và curl)
-├── tests/                              # Unit tests, Overfit-1-Batch offline, End-to-End Smoke & API tests
-├── Dockerfile                          # Image Python 3.12 + uv dùng chung cho dịch vụ api & ui
+├── tests/                              # Unit tests, Adversarial Edge Cases, AST Rule Compliance & API SSE tests
+├── Dockerfile                          # Image Python 3.12 + uv 2-stage cache dùng chung cho api & ui
+├── .dockerignore                       # Cô lập Docker build context (loại trừ .env, .venv, dữ liệu nặng)
 └── docker-compose.yml                  # Trọn gói: qdrant, postgres, langfuse, api, ui
 ```
 

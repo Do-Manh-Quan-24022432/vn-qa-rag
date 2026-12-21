@@ -1,0 +1,45 @@
+# Git & Agent rules / CI
+.git
+.gitignore
+.github
+.agents
+
+# Python virtual environments & caches
+.venv
+venv
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+dist
+build
+*.egg-info
+
+# Secrets & local environment files (never bake into Docker image)
+.env
+.env.*
+!.env.example
+
+# Heavy data, indexes, checkpoints & evaluation outputs
+data/raw
+data/processed
+checkpoints
+outputs
+logs
+qdrant_local
+*.bin
+*.safetensors
+*.pt
+*.onnx
+
+# Colab notebooks, test suite & IDE metadata
+notebooks
+.ipynb_checkpoints
+tests
+.vscode
+.idea
+.DS_Store
+Thumbs.db

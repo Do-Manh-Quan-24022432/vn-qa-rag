@@ -1,70 +1,56 @@
 ---
 trigger: glob
-globs: "src/ingestion/**, src/retrieval/**, src/generation/**, app/**"
-description: Khóa cứng kiến trúc Combo 1 Production cho Verifiable & Adaptive Vietnamese QA (Docling Ingestion + Parent-Child, Retrieval 3 tầng Qdrant/BM25/RRF/Reranker, Cascade Smart Router + Span Grounding, FastAPI SSE 5 event và Langfuse tracing).
+globs: "src/ingestion/**, src/retrieval/**, src/generation/**, src/observability/**, app/**, configs/**"
+description: Khóa cứng kiến trúc Combo 1 Production và các bất biến an toàn sản xuất (Docling + SQLite Parent-Child nguyên tử, Retrieval 3 tầng Qdrant/BM25/RRF/Sigmoid-Reranker, Cascade Smart Router + Span Grounding chống trích dẫn ma, FastAPI SSE 5 event, UI Proxy & Langfuse).
 ---
 
-# Luật Chuyên biệt: Kiến trúc Combo 1 Production (Verifiable & Adaptive RAG)
+# Luật Chuyên biệt: Kiến trúc Combo 1 Production & An toàn Vận hành
 
-Áp dụng tự động cho toàn bộ mã nguồn trong `src/ingestion/`, `src/retrieval/`, `src/generation/` và `app/`.
+Áp dụng tự động cho toàn bộ mã nguồn trong `src/ingestion/`, `src/retrieval/`, `src/generation/`, `src/observability/`, `app/` và `configs/`.
 
-## 1. Tầng Ingestion (`src/ingestion/`) — Bắt buộc Docling & Parent-Child
+## 1. Tầng Ingestion & SQLite Parent Docstore (`src/ingestion/`)
 
-- Tầng Ingestion phải tách biệt hoàn toàn với vector database và LLM, chuẩn hóa Unicode NFC ngay tại biên đầu vào.
-- **Bắt buộc dùng Docling** cho phân tích tài liệu nguồn (PDF/DOCX/Markdown có bảng biểu và cấu trúc phức tạp):
-  - Bảo toàn nguyên vẹn bảng Markdown (tiêu đề cột, dòng phân cách `|---|`, toàn bộ hàng dữ liệu); **tuyệt đối không** cắt ngang giữa bảng hoặc giữa một hàng bảng.
-  - Nếu bảng vượt quá ngưỡng kích thước child chunk, chỉ chia theo ranh giới hàng và lặp lại đầy đủ header bảng, trong khi parent chunk giữ trọn vẹn bảng gốc.
-- **Bảo toàn cấu trúc văn bản Việt Nam & Parent-Child Chunking**:
-  - Phân cấp đầy đủ `Chương / Điều / Khoản / Điểm` thành đường dẫn `hierarchy_path` (ví dụ: `"Chương II > Điều 4 > Khoản 2"`).
-  - Mọi `ChildChunk` và `ParentChunk` BẮT BUỘC lưu đủ metadata chuẩn:
-    - `parent_id`: Khóa liên kết từ child chunk tới parent chunk gốc.
-    - `hierarchy_path`: Đường dẫn phân cấp mục/điều.
-    - `page_no`: Số trang gốc của tài liệu (1-indexed; `1` với văn bản phẳng không phân trang).
-    - `has_table`: Cờ boolean đánh dấu chunk có chứa bảng biểu Markdown.
-  - Đồng thời lưu chính xác tọa độ ký tự `(start_char, end_char)` trên văn bản nguồn NFC để phục vụ Span Grounding và highlight trực tiếp trên UI.
+- Tách biệt hoàn toàn với vector database và LLM; chuẩn hóa Unicode NFC ngay tại biên đầu vào.
+- **Docling & Bảo toàn Bảng biểu tuyệt đối**:
+  - Bảo toàn nguyên vẹn bảng Markdown (header, dòng phân cách `|---|`, toàn bộ hàng dữ liệu) và giữ chú thích bảng (`table_caption`, ví dụ `Bảng 1: ...`) đi kèm bảng trong cùng `ParentChunk`.
+  - **Tuyệt đối không** cắt ngang bảng trong `ParentChunk`. Nếu bảng lớn hơn `child_chunk_size`, chỉ tách `ChildChunk` theo ranh giới hàng kèm lặp lại `table_caption` + header bảng.
+  - Phải xử lý an toàn bảng 0 dòng dữ liệu (chỉ có header + separator) và hàng bảng có ô trống `| | |` (không văng `IndexError`, không chọn ô rỗng làm bằng chứng trích dẫn).
+- **Phân cấp Pháp luật Việt Nam & Metadata bắt buộc**:
+  - Phân tích đủ 7 tầng pháp điển `Phần > Chương > Mục > Tiểu mục > Điều > Khoản > Điểm` (kèm `Phụ lục`) thành `hierarchy_path`.
+  - Mọi `Combo1ParentChunk` và `Combo1ChildChunk` BẮT BUỘC lưu đủ: `parent_id`, `doc_id`, `hierarchy_path`, `page_no` (1-indexed), `has_table`, và tọa độ chính xác `(start_char, end_char)` khớp 100% `document.markdown_content[start_char:end_char]`.
+- **SQLite Parent Docstore bền vững & Nguyên tử (`data/processed/docstore.db`)**:
+  - Bật `PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000` và khóa `threading.RLock`.
+  - Lưu cả bảng `documents` và `parent_chunks`; cập nhật tài liệu qua `replace_document(doc, parents)` trong **đúng 1 transaction nguyên tử** để tự động hydrate lại toàn bộ trạng thái khi máy chủ khởi động lại.
 
-## 2. Tầng Retrieval (`src/retrieval/`) — Bắt buộc chuẩn 3 tầng + Parent Expansion
+## 2. Tầng Retrieval 3 Tầng & Hiệu chuẩn Reranker (`src/retrieval/`)
 
-Mọi truy vấn bắt buộc đi qua đúng pipeline 3 tầng sau (mọi siêu tham số đọc từ `configs/retrieval.yaml`):
+Mọi siêu tham số nạp từ `configs/rag.yaml` và `configs/retrieval.yaml` (đồng bộ nhất quán giữa hai tệp):
 
-1. **Tầng 1 — Hybrid Candidate Retrieval (Dense + Lexical)**:
-   - **Qdrant Dense Search**: Dùng `BAAI/bge-m3` lưu trên Qdrant (hỗ trợ chuyển đổi `local` / `server` qua config).
-   - **BM25 Tiếng Việt**: Dùng chung bộ chuẩn hóa Unicode NFC và tách từ `pyvi` thống nhất từ `src/ingestion/text_norm.py` (đồng nhất 100% giữa Extractive QA và BM25).
+1. **Tầng 1 — Hybrid Candidate Retrieval (Song song Dense + Lexical)**:
+   - **Qdrant Dense (`BAAI/bge-m3`)**: Upsert theo lô (`upsert_batch_size`), hỗ trợ `local` / `server`, đóng client an toàn qua `close()` tôn trọng quyền sở hữu (`_owns_client`). Khi nạp lại tài liệu trùng `doc_id`, BẮT BUỘC tính xong vector mới rồi mới gọi `delete_by_doc_id(doc_id)` trước khi upsert để triệt tiêu ghost vectors mà không mất dữ liệu nếu embedder lỗi.
+   - **BM25 Tiếng Việt**: Dùng chung bộ tách từ `src/ingestion/text_norm.py`, tráo `_snapshot` nguyên tử dưới `RLock` cho phép đọc đồng thời lock-free, lưu chỉ mục dạng compact JSON.
 2. **Tầng 2 — Reciprocal Rank Fusion (RRF)**:
-   - Gộp danh sách ứng viên từ Qdrant Dense và BM25 bằng công thức RRF chuẩn với `k=60` (nạp từ `configs/retrieval.yaml`, không hardcode).
-3. **Tầng 3 — Cross-Encoder Reranker & Parent Chunk Expansion**:
-   - Chấm lại top-N ứng viên sau RRF bằng Cross-Encoder Reranker (`BAAI/bge-reranker-v2-m3`).
-   - Thực hiện **Parent Chunk Expansion**: ánh xạ các child chunk vượt ngưỡng về `ParentChunk` tương ứng qua `parent_id`, khử trùng lặp và giữ nguyên thứ tự điểm Reranker cao nhất trước khi đưa sang tầng Routing.
+   - Hợp nhất kết quả Dense và BM25 với `rrf_k` từ cấu hình (`k=60`).
+3. **Tầng 3 — Cross-Encoder Reranker (`BAAI/bge-reranker-v2-m3`) & Parent Expansion**:
+   - **Hiệu chuẩn Sigmoid bắt buộc**: Truyền `nn.Identity()` vào `CrossEncoder` để tắt activation ngầm định (chống double-sigmoid), sau đó chuẩn hóa raw logits qua `_stable_sigmoid` (chống tràn số ở `±1000` và trả `0.0` cho `NaN`/`-inf`) để điểm rerank luôn nằm chuẩn trong `[0.0, 1.0]` khớp với ngưỡng `min_rerank_score`.
+   - **Parent Chunk Expansion**: Ánh xạ child hits vượt ngưỡng về `ParentChunk` qua SQLite Docstore, khử trùng lặp theo điểm rerank cao nhất và không trả về nguồn rác dưới ngưỡng lọc.
 
-Mọi thành phần nặng (embedder, Qdrant client, reranker) phải khai báo qua `Protocol` để kiểm thử cục bộ chạy được offline và xác định.
+## 3. Tầng Routing, Generation & Span Grounding (`src/generation/`)
 
-## 3. Tầng Routing & Generation (`src/generation/`) — Cascade Smart Router & Span Grounding
+Thực thi **Cascade Smart Router 3 chốt** đọc ngưỡng thống nhất `cfg.early_abstention_threshold` (`generation.router.min_rerank_score`):
 
-Áp dụng kiến trúc **Cascade Smart Router** tuần tự 3 chốt kiểm soát:
-
-1. **Chốt 1 — Early Abstention theo ngưỡng Reranker**:
-   - Nếu không có kết quả hoặc điểm cao nhất từ Cross-Encoder Reranker nhỏ hơn ngưỡng cấu hình trong `configs/retrieval.yaml` / `configs/generation.yaml`, dừng sớm ngay lập tức và trả về thông điệp từ chối (Abstention) để triệt tiêu ảo giác và tiết kiệm chi phí LLM.
-2. **Chốt 2 — Nhánh nhanh PhoBERT Extractive QA**:
-   - Với câu hỏi tra cứu sự kiện đơn (không thuộc nhóm tổng hợp/so sánh/suy luận đa nguồn), chạy PhoBERT-v2 Extractive QA trên parent chunk đứng đầu.
-   - Nếu vượt ngưỡng `no_answer_threshold` và ngưỡng tin cậy router, trả ngay span trích xuất kèm trích dẫn `[1]` và tọa độ chính xác `(start_char, end_char)` trên tài liệu gốc.
+1. **Chốt 1 — Early Abstention**: Khi không có `ParentChunk` hoặc `max_rerank_score < min_rerank_score`, từ chối trả lời ngay lập tức (`route="abstain"`).
+2. **Chốt 2 — Fast Path PhoBERT Extractive QA**: Áp dụng cho câu hỏi tra cứu đơn (không chứa từ khóa tổng hợp/so sánh và không ở chế độ `rag_only`). Nếu `not is_unanswerable`, `confidence >= extractive_min_confidence` và `0 <= char_start < char_end <= len(parent.text)`, trả ngay đoạn trích nguyên văn kèm `[1]` và tọa độ gốc.
 3. **Chốt 3 — Fallback Verifiable LLM + Span Grounding**:
-   - Khi câu hỏi yêu cầu tổng hợp/so sánh/đọc bảng hoặc nhánh Extractive trả No-Answer / độ tin cậy thấp, chuyển sang LLM sinh câu trả lời bắt buộc gắn trích dẫn nội tuyến `[1][2]`.
-   - Chạy bước kiểm chứng & **Span Grounding** sau sinh để đối chiếu từng trích dẫn `[i]` với nguồn gốc, loại bỏ chỉ số không hợp lệ và trả về tọa độ chuẩn `(start_char, end_char)` (kèm `parent_id`, `page_no`, `hierarchy_path`) cho UI highlight trực tiếp.
-- Script huấn luyện QLoRA (`src/generation/qlora_train.py`) giữ tách biệt cho Google Colab GPU và đọc toàn bộ hyperparameter từ `configs/generation.yaml`.
+   - LLM client bất đồng bộ (`OpenAICompatibleAsyncLLMClient`) bắt buộc dùng connection pool có timeout, retry/exponential backoff cho lỗi mạng tạm thời (`429`, `5xx`), và bỏ qua an toàn dòng SSE JSON lỗi định dạng.
+   - **Span Grounding & Chống Ảo giác nghiêm ngặt (`src/generation/span_grounder.py`, `citation_verifier.py`)**:
+     - Phát hiện mọi **trích dẫn ma** (`[0]`, `[99]` vượt ngoài `1..len(parents)`), câu trả lời thiếu trích dẫn nội tuyến, câu hỏi tiền tệ/lệ phí nhưng ngữ cảnh không có đơn vị tiền, hoặc số liệu không xuất hiện trong nguồn được trích dẫn.
+     - Khi `abstain_on_invalid_grounding: true` và kết quả kiểm chứng không hợp lệ (`not grounding.is_valid`), BẮT BUỘC chặn câu trả lời ảo giác và chuyển về thông điệp từ chối an toàn (`routing_reason="grounding_verification_failed"`).
+   - Cả hai đường `aanswer()` (đồng bộ JSON) và `astream_events()` (SSE) đều phải tôn trọng `mode` (`auto_router` / `extractive_only` / `rag_only`) và bắt ngoại lệ LLM để phục hồi về `abstain` (`routing_reason="llm_stream_error"`) thay vì văng lỗi HTTP 500.
 
-## 4. Tầng Serving & Observability (`app/`) — FastAPI SSE 5 Event & Langfuse
+## 4. Tầng Serving, UI Proxy & Observability (`app/`, `src/observability/`)
 
-- **FastAPI SSE Streaming chuẩn 5 event** theo đúng thứ tự vòng đời xử lý:
-  1. `status`: Trạng thái tiến trình xử lý và quyết định của Cascade Smart Router (truy hồi, rerank, early abstention, extractive hoặc LLM fallback).
-  2. `sources`: Danh sách nguồn `ParentChunk` sau Parent Chunk Expansion kèm metadata (`parent_id`, `hierarchy_path`, `page_no`, `has_table`, điểm rerank).
-  3. `token`: Luồng từng mảnh văn bản câu trả lời sinh/trích xuất trực tiếp.
-  4. `citations`: Danh sách trích dẫn `[1][2]` đã kiểm chứng kèm kết quả Span Grounding `(start_char, end_char)` để giao diện highlight ngay lập tức.
-  5. `done`: Kết thúc luồng kèm toàn văn câu trả lời cuối cùng, cờ abstention và chi tiết độ trễ (`latency_ms`).
-- **Observability với Langfuse (Toggleable)**:
-  - Tích hợp tracing Langfuse bao phủ toàn bộ trace (Retrieval, Rerank, Router, Extractive/LLM, Span Grounding).
-  - Bắt buộc cho phép bật/tắt an toàn qua biến môi trường `.env` (`LANGFUSE_ENABLED=true|false`); khi `LANGFUSE_ENABLED=false` (mặc định trong test/CI offline), dùng no-op tracer và **không** phát sinh kết nối mạng hay lỗi thiếu khóa API.
-
-## 5. Cấm Hardcode tham số & Bí mật
-
-- **Nghiêm cấm** hardcode tên mô hình (`BAAI/bge-m3`, `BAAI/bge-reranker-v2-m3`, PhoBERT, LLM), `rrf_k`, kích thước chunk, ngưỡng Early Abstention / `no_answer_threshold` / router, prompt hệ thống, địa chỉ Qdrant hay khóa Langfuse trong mã Python.
-- Toàn bộ tham số phải nạp thông qua `src/config.py` (`pydantic-settings`) từ `configs/*.yaml` và `.env`.
+- **Non-blocking & Bounded Upload**: Mọi endpoint `async def` gọi tác vụ CPU/SQLite/Qdrant/Model phải qua `asyncio.to_thread`; upload tệp đọc theo chunk giới hạn bởi `server.max_upload_size_mb` (vượt ngưỡng trả `413`, sai định dạng/UTF-8 trả `400`, văn bản rỗng/khoảng trắng trả `422`).
+- **Chuẩn 5 Event SSE (`/api/v1/query/stream`)**: Luôn phát đúng thứ tự `status` → `sources` → `token` → `citations` → `done` (kể cả khi dừng sớm hoặc gặp lỗi mạng LLM vẫn phải chốt sự kiện `done` kèm `latency_ms` và `trace_id`).
+- **UI Proxy (`app/ui.py`)**: Dùng chung `httpx.AsyncClient` khởi tạo trong `lifespan`, dọn dẹp luồng SSE đúng 1 lần (`BackgroundTask` + cờ idempotent) và chuyển mọi `httpx.HTTPError` khi mất kết nối backend thành HTTP `502 Bad Gateway`.
+- **Langfuse Observability (`src/observability/tracing.py`)**: Bọc đủ 6 span (`retrieve`, `rerank`, `router`, `extractive_qa`, `llm_generate`, `span_grounding`); dùng bộ nhớ đệm giới hạn kích thước (`OrderedDict`/`deque`) không rò rỉ RAM; tự động no-op tuyệt đối khi `LANGFUSE_ENABLED=false`.

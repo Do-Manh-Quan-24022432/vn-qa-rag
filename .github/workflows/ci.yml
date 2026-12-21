@@ -1,0 +1,46 @@
+name: Quality Gate CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-gate:
+    name: Ruff + Pytest + E2E Smoke Test (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv with dependency caching
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies (core + dev + app)
+        run: uv sync --frozen --extra dev --extra app
+
+      - name: Gate 1 — Lint check (Ruff)
+        run: uv run ruff check .
+
+      - name: Gate 2 — Format check (Ruff)
+        run: uv run ruff format --check .
+
+      - name: Gate 3 — Full Unit, Edge-Case & Rule Compliance Suite (Pytest)
+        run: uv run pytest -v
+
+      - name: Gate 4 — End-to-End FastAPI SSE Smoke Test
+        run: bash scripts/smoke_test.sh --mode testclient

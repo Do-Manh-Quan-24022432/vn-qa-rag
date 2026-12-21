@@ -402,8 +402,11 @@ def _split_text_spans(
     return spans
 
 
-def _section_key(block: ParsedBlock) -> tuple[str | None, str | None]:
-    return (block.metadata.chuong, block.metadata.dieu)
+def _section_key(
+    block: ParsedBlock,
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    meta = block.metadata
+    return (meta.phan, meta.chuong, meta.muc, meta.tieu_muc, meta.dieu)
 
 
 def _split_table_to_combo1_children(

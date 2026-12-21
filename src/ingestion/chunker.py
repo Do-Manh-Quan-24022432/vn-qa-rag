@@ -47,8 +47,11 @@ class ChunkedDocument(BaseModel):
     children: list[ChildChunk]
 
 
-def _section_group_key(block: ParsedBlock) -> tuple[str | None, str | None]:
-    return (block.metadata.chuong, block.metadata.dieu)
+def _section_group_key(
+    block: ParsedBlock,
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    meta = block.metadata
+    return (meta.phan, meta.chuong, meta.muc, meta.tieu_muc, meta.dieu)
 
 
 def _group_blocks_into_parents(

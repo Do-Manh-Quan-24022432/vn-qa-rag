@@ -32,9 +32,17 @@ _CHATML_TURN_RE = re.compile(
     r"<\|im_start\|>\s*(system|user|assistant)\s*\n?(.*?)(?:<\|im_end\|>|(?=<\|im_start\|>)|\Z)",
     re.DOTALL | re.IGNORECASE,
 )
-_DIEU_REF_RE = re.compile(r"\bĐiều\s+\d+[a-zđ]?\b", re.IGNORECASE)
-_CHUONG_REF_RE = re.compile(r"\bChương\s+(?:[IVXLCDM]+|\d+)\b", re.IGNORECASE)
-_DOC_IDENTITY_RE = re.compile(r"\b\d+/\d{4}/[A-ZĐ0-9-]+\b")
+_DIEU_REF_RE = re.compile(r"(?<![^\W_])Điều\s+\d+[a-zđ]?(?![^\W_])", re.IGNORECASE)
+_CHUONG_REF_RE = re.compile(
+    r"(?<![^\W_])(?:Chương\s+(?:[IVXLCDM]+|\d+)|Phụ\s+lục\s+(?:[IVXLCDM]+|\d+))(?![^\W_])",
+    re.IGNORECASE,
+)
+_DOC_IDENTITY_RE = re.compile(
+    r"(?<![^\W_])\d+[A-Za-z]?/(?:"
+    r"\d{4}/[A-ZĐƯ][A-ZĐƯa-zđư0-9-]*"
+    r"|(?:VBHN|QĐ|CT|NQ|TT|TTLT|NĐ|PL|L|TB|KH|HD)-[A-ZĐƯ][A-ZĐƯa-zđư0-9-]*"
+    r")(?![^\W_])"
+)
 _SAFE_DOC_ID_RE = re.compile(r"[^0-9A-Za-z_.-]+")
 
 
@@ -398,13 +406,21 @@ def parse_vlsp_legal_corpus_row(
         lines.append(" | ".join(meta_parts))
 
     body_count = 0
+    last_phan = ""
     last_chuong = ""
+    last_muc = ""
+    last_tieu_muc = ""
 
     if isinstance(chunks, Sequence) and not isinstance(chunks, (str, bytes)):
         for ch in chunks:
             if not isinstance(ch, Mapping):
                 continue
-            chuong = normalize_nfc(str(ch.get("chương") or ch.get("chuong") or "")).strip()
+            phan = normalize_nfc(str(ch.get("phần") or ch.get("phan") or "")).strip()
+            chuong = normalize_nfc(
+                str(ch.get("chương") or ch.get("chuong") or ch.get("phụ lục") or "")
+            ).strip()
+            muc = normalize_nfc(str(ch.get("mục") or ch.get("muc") or "")).strip()
+            tieu_muc = normalize_nfc(str(ch.get("tiểu mục") or ch.get("tieu_muc") or "")).strip()
             dieu = normalize_nfc(str(ch.get("điều") or ch.get("dieu") or "")).strip()
             noi_dung = normalize_nfc(
                 str(ch.get("nội dung") or ch.get("noi_dung") or ch.get("content") or "")
@@ -413,9 +429,25 @@ def parse_vlsp_legal_corpus_row(
             if not noi_dung and not dieu:
                 continue
 
+            if phan and phan != last_phan:
+                lines.append(_format_heading_line("##", phan, fallback_prefix="Phần"))
+                last_phan = phan
+                last_chuong = ""
+                last_muc = ""
+                last_tieu_muc = ""
             if chuong and chuong != last_chuong:
-                lines.append(_format_heading_line("##", chuong, fallback_prefix="Chương"))
+                fb_ch = "Phụ lục" if chuong.lower().startswith("phụ lục") else "Chương"
+                lines.append(_format_heading_line("##", chuong, fallback_prefix=fb_ch))
                 last_chuong = chuong
+                last_muc = ""
+                last_tieu_muc = ""
+            if muc and muc != last_muc:
+                lines.append(_format_heading_line("###", muc, fallback_prefix="Mục"))
+                last_muc = muc
+                last_tieu_muc = ""
+            if tieu_muc and tieu_muc != last_tieu_muc:
+                lines.append(_format_heading_line("####", tieu_muc, fallback_prefix="Tiểu mục"))
+                last_tieu_muc = tieu_muc
             if dieu:
                 lines.append(_format_heading_line("###", dieu, fallback_prefix="Điều"))
             if noi_dung:
