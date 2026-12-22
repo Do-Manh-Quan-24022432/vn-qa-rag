@@ -52,6 +52,7 @@ const cancelIngestBtn = document.getElementById("cancel-ingest-btn");
 const ingestForm = document.getElementById("ingest-form");
 
 function showToast(message, isError = false) {
+  if (!toastBanner) return;
   toastBanner.textContent = message;
   toastBanner.className = isError ? "toast-banner error" : "toast-banner";
   toastBanner.hidden = false;
@@ -60,6 +61,20 @@ function showToast(message, isError = false) {
     toastBanner.hidden = true;
   }, 6000);
 }
+
+// Bẫy lỗi JavaScript & Promise tức thì ngay trên giao diện (không để lỗi âm thầm trong F12)
+window.addEventListener("error", (ev) => {
+  const msg = ev?.error?.message || ev?.message || "Lỗi không xác định";
+  const loc = ev?.lineno ? ` (dòng ${ev.lineno})` : "";
+  showToast(`⚠️ Phát hiện lỗi giao diện JS${loc}: ${msg}`, true);
+});
+
+window.addEventListener("unhandledrejection", (ev) => {
+  const reason = ev?.reason;
+  const msg =
+    reason instanceof Error ? reason.message : String(reason || "Promise bị từ chối");
+  showToast(`⚠️ Phát hiện lỗi bất đồng bộ JS: ${msg}`, true);
+});
 
 function setViewerMode(mode) {
   state.viewerMode = mode === "parent" ? "parent" : "full";
@@ -662,7 +677,9 @@ async function askStreaming(question) {
       body: JSON.stringify({ question, mode }),
     });
     if (!res.ok || !res.body) {
-      throw new Error(`Lỗi máy chủ (${res.status})`);
+      const errData = await res.json().catch(() => ({}));
+      const detail = errData?.detail ? `: ${errData.detail}` : "";
+      throw new Error(`Lỗi máy chủ (${res.status})${detail}`);
     }
 
     const reader = res.body.getReader();
@@ -764,6 +781,7 @@ async function askStreaming(question) {
   } catch (err) {
     setRouteBadge(ui.badge, "abstain");
     ui.body.textContent = `Đã xảy ra lỗi khi gọi API: ${err.message}`;
+    showToast(`⚠️ Lỗi truy vấn API: ${err.message}`, true);
   } finally {
     submitBtn.disabled = false;
     messagesEl.scrollTop = messagesEl.scrollHeight;

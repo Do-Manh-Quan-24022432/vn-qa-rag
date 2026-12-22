@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
@@ -32,6 +34,7 @@ from src.observability.tracing import FeedbackRecord
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _UPLOAD_CHUNK_BYTES = 64 * 1024
+logger = logging.getLogger("vn_qa_rag.api")
 
 
 class QueryStreamRequest(BaseModel):
@@ -158,10 +161,25 @@ def create_app(service: QAService | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def disable_static_browser_cache(request: Request, call_next: Any) -> Response:
+        t0 = time.perf_counter()
         response: Response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.2f}"
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache, must-revalidate"
         return response
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "detail": f"Lỗi nội bộ máy chủ ({type(exc).__name__}): {exc}",
+                "path": request.url.path,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/", include_in_schema=False)
     def serve_demo_ui() -> FileResponse:
