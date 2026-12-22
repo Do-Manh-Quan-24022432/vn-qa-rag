@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, status
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -156,6 +156,13 @@ def create_app(service: QAService | None = None) -> FastAPI:
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app.middleware("http")
+    async def disable_static_browser_cache(request: Request, call_next: Any) -> Response:
+        response: Response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
     @app.get("/", include_in_schema=False)
     def serve_demo_ui() -> FileResponse:
         index_file = STATIC_DIR / "index.html"
@@ -164,7 +171,10 @@ def create_app(service: QAService | None = None) -> FastAPI:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Không tìm thấy giao diện Demo tại app/static/index.html.",
             )
-        return FileResponse(index_file)
+        return FileResponse(
+            index_file,
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -290,6 +300,13 @@ def create_app(service: QAService | None = None) -> FastAPI:
     ) -> list[SuggestedQuestion]:
         """Trả về bộ câu hỏi gợi ý động phù hợp với tài liệu/dữ liệu vừa nạp."""
         return _get_service().get_suggested_questions(limit=limit, doc_id=doc_id)
+
+    @app.delete("/api/documents")
+    async def clear_documents() -> dict[str, Any]:
+        """Xóa toàn bộ tài liệu đang nạp khỏi SQLite, BM25 và Vector Store."""
+        svc = _get_service()
+        await asyncio.to_thread(svc.clear_all_documents)
+        return {"cleared": True}
 
     @app.delete("/api/documents/{doc_id}")
     async def delete_document(doc_id: str) -> dict[str, Any]:

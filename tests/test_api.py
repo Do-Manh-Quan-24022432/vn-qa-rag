@@ -694,13 +694,18 @@ def test_ui_datasets_library_json_jsonl_upload_suggested_questions_and_delete(
         assert q_resp.status_code == 200
         assert "45 ngày" in q_resp.json()["answer"]
 
-        # 3. Upload tệp .jsonl và .json (ViQuAD) trực tiếp qua POST /api/v1/ingest
-        jsonl_bytes = (json.dumps(ns_rows[0], ensure_ascii=False) + "\n").encode("utf-8")
+        # 3. Upload tệp .jsonl nhiều bản ghi & .json (ViQuAD) trực tiếp qua POST /api/v1/ingest
+        jsonl_bytes = (
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in ns_rows[:2]) + "\n"
+        ).encode("utf-8")
         up_jsonl = client.post(
             "/api/v1/ingest",
             files={"file": ("my_legal_data.jsonl", jsonl_bytes, "application/jsonl")},
         )
         assert up_jsonl.status_code == 201
+        jsonl_summary = up_jsonl.json()
+        assert jsonl_summary["batch_documents_loaded"] >= 2
+        assert jsonl_summary["sample_questions_added"] >= 0
 
         viquad_payload = {
             "version": "viquad_test",
@@ -742,7 +747,34 @@ def test_ui_datasets_library_json_jsonl_upload_suggested_questions_and_delete(
             "Trường được thành lập vào năm nào?" in item["question"] for item in sug_resp.json()
         )
 
-        # 4. Dán Markdown mới tự sinh câu hỏi gợi ý theo Điều & Bảng và xóa tài liệu bằng DELETE
+        # 4. Văn xuôi tự do (không có Điều/Khoản) vẫn tự sinh câu hỏi trả lời được đúng con số
+        prose_resp = client.post(
+            "/api/documents/ingest",
+            json={
+                "doc_id": "hoc_phi_he_2026",
+                "title": "Thông báo Học phí Hè 2026",
+                "content": (
+                    "Học phí học kỳ hè năm 2026 là 580.000 đồng một tín chỉ đối với hệ chuẩn.\n"
+                    "Thời hạn đóng học phí học kỳ hè là 10 ngày làm việc kể từ ngày đăng ký.\n"
+                ),
+            },
+        )
+        assert prose_resp.status_code == 201
+        assert prose_resp.json()["sample_questions_added"] >= 1
+        sug_prose = client.get(
+            "/api/v1/suggested-questions",
+            params={"doc_id": "hoc_phi_he_2026"},
+        ).json()
+        assert sug_prose and sug_prose[0]["source_doc_id"] == "hoc_phi_he_2026"
+        ans_prose = client.post(
+            "/api/v1/query",
+            json={"question": sug_prose[0]["question"], "mode": "auto_router"},
+        )
+        assert ans_prose.status_code == 200
+        assert ans_prose.json()["is_abstained"] is False
+        assert "580.000 đồng" in ans_prose.json()["answer"]
+
+        # 5. Dán Markdown có Điều & xóa từng tài liệu hoặc xóa sạch kho bằng DELETE
         md_resp = client.post(
             "/api/documents/ingest",
             json={
@@ -764,14 +796,38 @@ def test_ui_datasets_library_json_jsonl_upload_suggested_questions_and_delete(
         assert del_resp.json()["deleted"] is True
         assert client.get("/api/documents/custom_policy_2026").status_code == 404
 
-        # 5. Kiểm chứng HTML/JS mới của UI có đủ Thư viện Data, câu hỏi động và reset viewerMode
-        html_text = client.get("/").text
-        js_text = client.get("/static/app.js").text
+        # 6. Kiểm chứng Cache-Control, HTML/JS đồng bộ câu hỏi và cấu hình .vscode/launch.json
+        root_get = client.get("/")
+        js_get = client.get("/static/app.js")
+        assert "no-cache" in root_get.headers.get("cache-control", "")
+        assert "no-cache" in js_get.headers.get("cache-control", "")
+        html_text = root_get.text
+        js_text = js_get.text
         assert "open-datasets-btn" in html_text
+        assert "clear-docs-btn" in html_text
         assert ".json,.jsonl" in html_text
         assert "doc-list" in html_text
         assert "/api/v1/datasets/load" in js_text
         assert "/api/v1/suggested-questions" in js_text
         assert 'setViewerMode("full")' in js_text
+
+        clear_resp = client.delete("/api/documents")
+        assert clear_resp.status_code == 200
+        assert clear_resp.json()["cleared"] is True
+        assert client.get("/api/documents").json() == []
+        assert client.get("/api/v1/suggested-questions").json() == []
+
+        launch_path = project_root / ".vscode" / "launch.json"
+        if launch_path.is_file():
+            launch_cfg = json.loads(launch_path.read_text(encoding="utf-8"))
+            cfg_names = {c["name"] for c in launch_cfg.get("configurations", [])}
+            assert all("envFile" not in c for c in launch_cfg.get("configurations", []))
+            uvicorn_cfgs = [
+                c for c in launch_cfg.get("configurations", []) if c.get("module") == "uvicorn"
+            ]
+            assert len(uvicorn_cfgs) >= 3
+            assert all("serverReadyAction" in c for c in uvicorn_cfgs)
+            for comp in launch_cfg.get("compounds", []):
+                assert set(comp.get("configurations", [])) <= cfg_names
     finally:
         service.close()

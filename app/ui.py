@@ -59,6 +59,13 @@ def create_ui_app(
     if STATIC_DIR.is_dir():
         ui_app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @ui_app.middleware("http")
+    async def disable_static_browser_cache(request: Request, call_next: object) -> Response:
+        response: Response = await call_next(request)  # type: ignore[operator]
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
     @ui_app.get("/", include_in_schema=False)
     def serve_index() -> FileResponse:
         index_file = STATIC_DIR / "index.html"
@@ -67,7 +74,10 @@ def create_ui_app(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Không tìm thấy giao diện tại app/static/index.html.",
             )
-        return FileResponse(index_file)
+        return FileResponse(
+            index_file,
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
 
     async def _proxy_request(request: Request, target_path: str) -> Response:
         url = f"{upstream_base}/{target_path.lstrip('/')}"

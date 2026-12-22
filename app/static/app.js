@@ -5,6 +5,7 @@ const state = {
   docSummaries: [],
   parentsById: {},
   activeDocId: null,
+  focusedQuestionDocId: null,
   activeCitations: [],
   selectedCitation: null,
   viewerMode: "full", // "full" | "parent"
@@ -17,6 +18,7 @@ const toastBanner = document.getElementById("toast-banner");
 const docSelect = document.getElementById("doc-select");
 const docCountBadge = document.getElementById("doc-count-badge");
 const docFilterInput = document.getElementById("doc-filter-input");
+const clearDocsBtn = document.getElementById("clear-docs-btn");
 const docListEl = document.getElementById("doc-list");
 const docViewer = document.getElementById("doc-viewer");
 const highlightInfo = document.getElementById("highlight-info");
@@ -116,7 +118,18 @@ function renderSuggestedQuestions() {
   }
 
   if (promptsTitleEl) {
-    promptsTitleEl.textContent = `Câu hỏi gợi ý (${list.length} câu sẵn có theo dữ liệu đang nạp)`;
+    const focusedSummary = state.focusedQuestionDocId
+      ? state.docSummaries.find((d) => d.doc_id === state.focusedQuestionDocId)
+      : null;
+    if (focusedSummary) {
+      const shortFocus =
+        focusedSummary.title.length > 34
+          ? `${focusedSummary.title.slice(0, 32)}…`
+          : focusedSummary.title;
+      promptsTitleEl.textContent = `Câu hỏi gợi ý ưu tiên cho "${shortFocus}" (${list.length} câu)`;
+    } else {
+      promptsTitleEl.textContent = `Câu hỏi gợi ý (${list.length} câu sẵn có theo dữ liệu đang nạp)`;
+    }
   }
 
   for (const item of visible) {
@@ -161,6 +174,7 @@ async function fetchSuggestedQuestions(docId = null) {
     if (!res.ok) return;
     const data = await res.json().catch(() => null);
     if (Array.isArray(data)) {
+      state.focusedQuestionDocId = docId || null;
       state.suggestedQuestions = data;
       state.promptPageOffset = 0;
       renderSuggestedQuestions();
@@ -207,10 +221,11 @@ function renderDocumentList() {
     const shortTitle = d.title.length > 36 ? `${d.title.slice(0, 34)}…` : d.title;
     selectBtn.textContent =
       `${d.has_tables ? "📊 " : "📄 "}${shortTitle} (${d.num_children}c)`;
-    selectBtn.addEventListener("click", () => {
+    selectBtn.addEventListener("click", async () => {
       state.selectedCitation = null;
       setViewerMode("full");
-      loadDocument(d.doc_id, false, true);
+      await loadDocument(d.doc_id, false, true);
+      await fetchSuggestedQuestions(d.doc_id);
     });
 
     const delBtn = document.createElement("button");
@@ -247,9 +262,37 @@ async function deleteDocumentById(docId, title) {
     showToast(`Đã xóa tài liệu "${title}".`);
     await fetchHealth();
     await fetchDocuments();
-    await fetchSuggestedQuestions();
+    await fetchSuggestedQuestions(state.activeDocId);
   } catch (err) {
     showToast(`Không xóa được tài liệu: ${err.message}`, true);
+  }
+}
+
+async function clearAllDocuments() {
+  if (!state.docSummaries.length) {
+    showToast("Kho dữ liệu hiện đã trống.");
+    return;
+  }
+  try {
+    const res = await fetch("/api/documents", { method: "DELETE" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    state.docs = {};
+    state.docSummaries = [];
+    state.parentsById = {};
+    state.activeDocId = null;
+    state.focusedQuestionDocId = null;
+    state.activeCitations = [];
+    state.selectedCitation = null;
+    state.suggestedQuestions = [];
+    renderSuggestedQuestions();
+    await fetchHealth();
+    await fetchDocuments();
+    showToast("Đã xóa sạch toàn bộ tài liệu trong kho. Hãy nạp bộ dữ liệu hoặc tệp mới!");
+  } catch (err) {
+    showToast(`Không thể xóa kho dữ liệu: ${err.message}`, true);
   }
 }
 
@@ -828,10 +871,16 @@ if (docFilterInput) {
   docFilterInput.addEventListener("input", () => renderDocumentList());
 }
 
-docSelect.addEventListener("change", () => {
+if (clearDocsBtn) {
+  clearDocsBtn.addEventListener("click", () => clearAllDocuments());
+}
+
+docSelect.addEventListener("change", async () => {
   state.selectedCitation = null;
   setViewerMode("full");
-  loadDocument(docSelect.value, false, true);
+  const nextId = docSelect.value;
+  await loadDocument(nextId, false, true);
+  await fetchSuggestedQuestions(nextId);
 });
 
 viewFullBtn.addEventListener("click", () => {
@@ -872,10 +921,18 @@ uploadFileInput.addEventListener("change", async () => {
     await fetchHealth();
     await fetchDocuments(data.doc_id, true);
     await fetchSuggestedQuestions(data.doc_id);
-    showToast(
-      `Đã nạp "${data.title}" (${data.num_parents} parents, ${data.num_children} chunks) ` +
-        `và cập nhật câu hỏi gợi ý bên trái!`
-    );
+    const batchCount = Number(data.batch_documents_loaded || 1);
+    const addedQ = Number(data.sample_questions_added || 0);
+    if (batchCount > 1) {
+      showToast(
+        `Đã nạp ${batchCount} tài liệu từ "${file.name}" và thêm ${addedQ} câu hỏi gợi ý bên trái!`
+      );
+    } else {
+      showToast(
+        `Đã nạp "${data.title}" (${data.num_parents} parents, ${data.num_children} chunks)` +
+          (addedQ > 0 ? ` · +${addedQ} câu hỏi gợi ý mới bên trái!` : "!")
+      );
+    }
   } catch (err) {
     showToast(`Không thể nạp tệp "${file.name}": ${err.message}`, true);
   } finally {
@@ -926,5 +983,5 @@ ingestForm.addEventListener("submit", async (e) => {
 (async function init() {
   await fetchHealth();
   await fetchDocuments();
-  await fetchSuggestedQuestions();
+  await fetchSuggestedQuestions(state.activeDocId);
 })();

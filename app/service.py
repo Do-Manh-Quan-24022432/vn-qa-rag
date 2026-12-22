@@ -80,6 +80,12 @@ QuestionCategory = Literal["factoid", "multi-hop", "unanswerable", "general"]
 
 _HEADING_LINE_RE = re.compile(r"^#{1,4}\s+(.+)$", re.MULTILINE)
 _TABLE_CAPTION_LINE_RE = re.compile(r"^\*\*(Bảng\s+\d+[^*]+)\*\*$", re.MULTILINE)
+_FACT_CLAUSE_RE = re.compile(
+    r"^([^|\n#]{12,95}?)\s+"
+    r"(là|gồm|bao gồm|tối đa là|tối thiểu là|được quy định là)\s+"
+    r"([^.\n]{2,120})",
+    re.IGNORECASE,
+)
 
 _TINY_DEFAULT_QUESTIONS: tuple[tuple[str, QuestionCategory, str], ...] = (
     (
@@ -159,6 +165,8 @@ class DocumentSummary(BaseModel):
     num_children: int = Field(ge=0)
     has_tables: bool = False
     parser_backend: str = "markdown_native"
+    batch_documents_loaded: int = Field(default=1, ge=1)
+    sample_questions_added: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def enforce_nfc(self) -> DocumentSummary:
@@ -280,9 +288,9 @@ class QAService:
         self._suggested_questions: list[SuggestedQuestion] = []
         self._hydrate_from_docstore()
 
-        if load_default_tiny_doc:
+        if load_default_tiny_doc and not self._documents:
             tiny_reg = cfg.resolve_path(cfg.base.paths.tiny_regulation_path)
-            if tiny_reg.is_file() and normalize_nfc(tiny_reg.stem) not in self._documents:
+            if tiny_reg.is_file():
                 self.ingest_file(tiny_reg)
 
         if vlsp_corpus_jsonl is not None and vlsp_corpus_jsonl.is_file():
@@ -421,7 +429,7 @@ class QAService:
 
             all_children = [ch for cd in self._chunked.values() for ch in cd.children]
             self.retriever.bm25.fit(all_children)
-            self._register_suggested_questions(
+            added_q = self._register_suggested_questions(
                 self._auto_generate_questions_for_doc(parsed_doc),
                 prepend=True,
             )
@@ -434,6 +442,8 @@ class QAService:
                 num_children=len(chunked.children),
                 has_tables=parsed_doc.has_tables,
                 parser_backend=parsed_doc.parser_backend,
+                batch_documents_loaded=1,
+                sample_questions_added=added_q,
             )
 
     def ingest_parsed_documents(
@@ -475,6 +485,11 @@ class QAService:
 
             all_children = [ch for cd in self._chunked.values() for ch in cd.children]
             self.retriever.bm25.fit(all_children)
+            for doc_for_q in [p[0] for p in prepared[:4]]:
+                self._register_suggested_questions(
+                    self._auto_generate_questions_for_doc(doc_for_q),
+                    prepend=False,
+                )
         return summaries
 
     def ingest_vlsp_jsonl(
@@ -588,6 +603,7 @@ class QAService:
             ]
 
         suggestions: list[SuggestedQuestion] = []
+        tag_short = doc.doc_id[:20]
         headings = [
             normalize_nfc(m.group(1)).strip()
             for m in _HEADING_LINE_RE.finditer(doc.markdown_content)
@@ -598,10 +614,11 @@ class QAService:
                 SuggestedQuestion(
                     question=f"Theo {doc.title}, {h} quy định những nội dung chính nào?",
                     category="factoid",
-                    label=f"⚡ {doc.doc_id[:22]}",
+                    label=f"⚡ {tag_short}",
                     source_doc_id=doc.doc_id,
                 )
             )
+
         captions = [
             normalize_nfc(m.group(1)).strip()
             for m in _TABLE_CAPTION_LINE_RE.finditer(doc.markdown_content)
@@ -609,18 +626,80 @@ class QAService:
         if captions:
             suggestions.append(
                 SuggestedQuestion(
-                    question=f"Tóm tắt và so sánh các mức trong {captions[0]} của {doc.title}?",
+                    question=f"So sánh các mức quy định trong {captions[0]} của {doc.title}?",
                     category="multi-hop",
                     label="🤖 Bảng biểu",
                     source_doc_id=doc.doc_id,
                 )
             )
-        if not suggestions:
+        elif doc.has_tables:
             suggestions.append(
                 SuggestedQuestion(
-                    question=f"Nội dung chính của tài liệu {doc.title} quy định về vấn đề gì?",
+                    question=f"So sánh và tổng hợp dữ liệu trong bảng biểu của {doc.title}?",
+                    category="multi-hop",
+                    label="🤖 Bảng biểu",
+                    source_doc_id=doc.doc_id,
+                )
+            )
+
+        # Trích câu hỏi trực tiếp từ mệnh đề thực tế trong văn bản (hỗ trợ cả văn xuôi tự do)
+        for raw_line in doc.markdown_content.splitlines():
+            clean_line = normalize_nfc(raw_line).strip()
+            if (
+                not clean_line
+                or clean_line.startswith(("#", "|", "**Bảng"))
+                or len(clean_line) < 25
+            ):
+                continue
+            for sent in re.split(r"(?<=[.!?])\s+", clean_line):
+                sent_clean = sent.strip().rstrip(".!?")
+                if len(sent_clean) < 22:
+                    continue
+                m_clause = _FACT_CLAUSE_RE.match(sent_clean)
+                if m_clause:
+                    subj = re.sub(r"^(?:Khoản\s+\d+\.?|\d+\.|[a-zđ]\))\s*", "", m_clause.group(1))
+                    verb = m_clause.group(2).lower()
+                    rhs = m_clause.group(3).strip()
+                    has_num = bool(re.search(r"\d", rhs))
+                    q_tail = (
+                        "là bao nhiêu?"
+                        if (has_num and "là" in verb)
+                        else ("bao gồm những gì?" if "gồm" in verb else "được quy định thế nào?")
+                    )
+                    q_built = f"{subj.strip()} {q_tail}"
+                else:
+                    words = re.sub(r"^(?:Khoản\s+\d+\.?|\d+\.|[a-zđ]\))\s*", "", sent_clean).split()
+                    if len(words) < 6:
+                        continue
+                    anchor = " ".join(words[: min(12, len(words))])
+                    has_num = bool(re.search(r"\d", sent_clean))
+                    q_built = (
+                        f"Mức hoặc con số cụ thể đối với '{anchor}' là bao nhiêu?"
+                        if has_num
+                        else f"Nội dung quy định cụ thể về '{anchor}' như thế nào?"
+                    )
+                if len(suggestions) < 3:
+                    suggestions.append(
+                        SuggestedQuestion(
+                            question=q_built,
+                            category="factoid",
+                            label=f"⚡ {tag_short}",
+                            source_doc_id=doc.doc_id,
+                        )
+                    )
+                if len(suggestions) >= 3:
+                    break
+            if len(suggestions) >= 3:
+                break
+
+        if not suggestions:
+            sub_headings = [h for h in headings if h != doc.title]
+            topic = sub_headings[0] if sub_headings else doc.title
+            suggestions.append(
+                SuggestedQuestion(
+                    question=f"Tài liệu nêu nội dung gì về {topic}?",
                     category="general",
-                    label=f"💬 {doc.doc_id[:22]}",
+                    label=f"💬 {tag_short}",
                     source_doc_id=doc.doc_id,
                 )
             )
@@ -635,6 +714,7 @@ class QAService:
         if not doc_ids:
             return
         # Nếu đang nạp kho luật thangvip (như Bước 7B), nạp kèm câu hỏi thật từ val.jsonl
+        has_real_legal_qa = False
         if any(did.startswith("law_") for did in doc_ids):
             val_qa_path = (
                 self.cfg.resolve_path(self.cfg.base.paths.data_raw_dir)
@@ -645,6 +725,7 @@ class QAService:
                 matched = self._load_matching_legal_qa_questions(val_qa_path, doc_ids, limit=24)
                 if matched:
                     self._register_suggested_questions(matched, prepend=True)
+                    has_real_legal_qa = True
         for did in doc_ids[:4]:
             if did == tiny_stem and any(d.startswith("law_") for d in doc_ids):
                 continue
@@ -652,7 +733,7 @@ class QAService:
             if doc is not None:
                 self._register_suggested_questions(
                     self._auto_generate_questions_for_doc(doc),
-                    prepend=(did != tiny_stem),
+                    prepend=(not has_real_legal_qa and did != tiny_stem),
                 )
 
     def _load_matching_legal_qa_questions(
@@ -791,13 +872,23 @@ class QAService:
                     if (s := parse_namsyntax_rag_row(r, index=idx)) is not None
                 ]
                 parsed_docs, _, _ = build_namsyntax_corpus_and_cases(samples, parser=self.parser)
+                ctx_doc_map = {
+                    normalize_nfc(d.markdown_content.split("\n\n", 1)[-1]).strip(): d.doc_id
+                    for d in parsed_docs
+                }
                 for s in samples:
                     cat = s.question_type
+                    first_ctx = (
+                        normalize_nfc(s.ground_truth_contexts[0]).strip()
+                        if s.ground_truth_contexts
+                        else ""
+                    )
                     extracted_questions.append(
                         SuggestedQuestion(
                             question=s.question,
                             category=cat,
                             label=self._category_label(cat),
+                            source_doc_id=ctx_doc_map.get(first_ctx),
                         )
                     )
             elif "article_content" in first and "doc_name" in first:
@@ -856,13 +947,19 @@ class QAService:
             raise ValueError("Tài liệu tải lên không tạo được đoạn chunk hợp lệ.")
 
         if extracted_questions:
-            self._register_suggested_questions(extracted_questions, prepend=True)
+            added_q = self._register_suggested_questions(extracted_questions, prepend=True)
         else:
+            added_q = 0
             for d in parsed_docs[:3]:
-                self._register_suggested_questions(
+                added_q += self._register_suggested_questions(
                     self._auto_generate_questions_for_doc(d), prepend=True
                 )
-        return summaries[0]
+        return summaries[0].model_copy(
+            update={
+                "batch_documents_loaded": len(summaries),
+                "sample_questions_added": added_q,
+            }
+        )
 
     def clear_all_documents(self) -> None:
         """Xóa sạch toàn bộ tài liệu đang nạp trong bộ nhớ, SQLite, BM25 và vector store."""
@@ -1003,13 +1100,23 @@ class QAService:
 
             docs, _, _ = build_namsyntax_corpus_and_cases(chosen, parser=self.parser)
             summaries = self.ingest_parsed_documents(docs)
+            ctx_doc_map = {
+                normalize_nfc(d.markdown_content.split("\n\n", 1)[-1]).strip(): d.doc_id
+                for d in docs
+            }
             for s in chosen:
                 cat: QuestionCategory = s.question_type
+                first_ctx = (
+                    normalize_nfc(s.ground_truth_contexts[0]).strip()
+                    if s.ground_truth_contexts
+                    else ""
+                )
                 new_questions.append(
                     SuggestedQuestion(
                         question=s.question,
                         category=cat,
                         label=self._category_label(cat),
+                        source_doc_id=ctx_doc_map.get(first_ctx),
                     )
                 )
         elif dataset_id == "thangvip_legal_qa":

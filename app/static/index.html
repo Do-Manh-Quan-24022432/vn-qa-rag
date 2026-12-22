@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Verifiable &amp; Adaptive Vietnamese QA — Combo 1 Demo</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261222" />
 </head>
 <body>
   <header class="topbar">
@@ -106,13 +106,23 @@
       </div>
 
       <div class="doc-browser">
-        <input
-          id="doc-filter-input"
-          type="search"
-          class="doc-filter-input"
-          placeholder="Lọc nhanh tài liệu đã nạp theo tên hoặc mã..."
-          aria-label="Lọc tài liệu"
-        />
+        <div class="doc-browser-top">
+          <input
+            id="doc-filter-input"
+            type="search"
+            class="doc-filter-input"
+            placeholder="Lọc nhanh tài liệu đã nạp theo tên hoặc mã..."
+            aria-label="Lọc tài liệu"
+          />
+          <button
+            id="clear-docs-btn"
+            class="btn-secondary btn-compact btn-danger-outline"
+            type="button"
+            title="Xóa sạch toàn bộ tài liệu đang nạp để nạp kho mới"
+          >
+            Xóa hết
+          </button>
+        </div>
         <div id="doc-list" class="doc-list" aria-label="Danh sách tài liệu đã lập chỉ mục"></div>
       </div>
 
@@ -168,6 +178,6 @@
     </form>
   </dialog>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261222"></script>
 </body>
 </html>

@@ -560,14 +560,32 @@ body {
   gap: 7px;
 }
 
+.doc-browser-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .doc-filter-input {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 6px 10px;
   font-size: 12px;
+}
+
+.btn-danger-outline {
+  white-space: nowrap;
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.btn-danger-outline:hover {
+  border-color: #f87171;
+  background: rgba(239, 68, 68, 0.16);
 }
 
 .doc-filter-input:focus {
